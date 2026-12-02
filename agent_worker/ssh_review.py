@@ -477,22 +477,38 @@ def short_label(command: str, info: dict[str, Any] | None) -> str:
 DEFAULT_READONLY: tuple[str, ...] = (
     # Proxmox
     "qm list ...", "qm config <id> ...", "qm status <id> ...", "qm pending <id>",
-    "qm guest exec <id> -- <cmd>", "qm guest cmd <id> get-osinfo", "qm guest cmd <id> network-get-interfaces",
+    "qm guest exec <id> -- <cmd>", "qm guest cmd <id> info", "qm guest cmd <id> ping",
+    "qm guest cmd <id> get-osinfo", "qm guest cmd <id> network-get-interfaces", "qm guest cmd <id> get-fsinfo",
+    "qm guest cmd <id> get-memory-blocks", "qm guest cmd <id> get-memory-block-info",
+    "qm guest cmd <id> get-host-name", "qm guest cmd <id> get-time", "qm guest cmd <id> get-timezone",
+    "qm guest cmd <id> get-users", "qm guest cmd <id> get-vcpus", "qm agent <id> ping",
     "pct list", "pct config <id> ...", "pct status <id> ...", "pct exec <id> -- <cmd>",
-    "pveversion ...", "pvesm status ...", "zpool status ...", "zpool list ...", "zfs list ...",
+    "pveversion ...", "pvesh get ...", "pvesm status ...", "pvesm list <arg> ...", "pvecm status", "pvecm nodes",
+    "ha-manager status ...", "zpool status ...", "zpool list ...", "zfs list ...", "zfs get ...",
+    "lvs ...", "vgs ...", "pvs ...",
     # containers
     "docker ps ...", "docker inspect ...", "docker logs ...", "docker images ...", "docker stats --no-stream ...",
     "docker compose ps ...", "docker compose logs ...", "docker version ...", "docker info ...",
     # files and text (read only)
     "cat ...", "ls ...", "head ...", "tail ...", "grep ...", "egrep ...", "fgrep ...", "wc ...", "stat ...",
     "echo ...", "readlink ...", "realpath ...", "md5sum ...", "sha256sum ...", "cut ...", "tr ...",
+    "sort ...", "uniq ...", "jq ...", "awk ...", "sed ...", "timeout <dur> <cmd>", "timeout -k <dur> <dur> <cmd>",
     # system state
     "df ...", "du ...", "free ...", "uptime ...", "uname ...", "whoami", "id ...", "hostname", "hostname -f",
     "hostname -I", "hostname -i", "hostnamectl", "hostnamectl status", "date", "ps ...", "lsblk ...",
     "lscpu ...", "lsusb ...", "lspci ...", "nproc", "sensors ...", "pwd", "true",
+    "blkid ...", "lsmod", "modinfo ...", "dmesg ...", "lsof ...", "lshw ...", "findmnt ...", "mount",
+    "top -b -n1 ...", "top -bn1 ...", "top -b -n 1 ...", "top -n1 -b ...",
+    "smartctl -a ...", "smartctl -i ...", "smartctl -H ...", "smartctl -x ...", "smartctl -A ...",
+    "smartctl --scan ...", "ethtool ...",
     "ip a", "ip addr", "ip -br a", "ip -br addr", "ip -br link", "ip -4 a", "ip -6 a", "ip a show ...",
     "ip addr show ...", "ip r", "ip route", "ip route show ...", "ip -6 route", "ip link", "ip link show ...",
-    "ip neigh", "ip neigh show ...",
+    "ip neigh", "ip neigh show ...", "ip address", "ip address show ...", "ip -br address", "ip -s link ...",
+    "ip -d link ...", "ip -d addr ...", "ip -j a ...", "ip -j addr ...", "ip -j link ...", "ip -j route ...",
+    "ip route list ...", "ip route get ...", "ip -4 route ...", "ip -6 neigh ...", "ip neighbour ...",
+    "ip rule", "ip rule show ...",
+    "bridge link", "bridge link show ...", "bridge fdb", "bridge fdb show ...", "bridge vlan",
+    "bridge vlan show ...", "bridge -d link ...",
     "ss ...", "netstat ...",
     "systemctl status ...", "systemctl is-active ...", "systemctl is-enabled ...", "systemctl is-failed ...",
     "systemctl list-units ...", "systemctl list-timers ...", "systemctl show ...", "systemctl cat ...",
@@ -505,8 +521,8 @@ DEFAULT_READONLY: tuple[str, ...] = (
 _NEVER_COMMANDS = frozenset({
     "tee", "dd", "rm", "mv", "cp", "ln", "chmod", "chown", "chgrp", "mkdir", "rmdir", "touch", "truncate",
     "shred", "install", "xargs", "eval", "exec", "source", ".", "sudo", "su", "doas", "reboot", "shutdown",
-    "poweroff", "halt", "kill", "pkill", "killall", "crontab", "mount", "umount", "mkfs", "fdisk", "parted",
-    "wipefs", "sed", "awk", "perl", "python", "python3", "env", "nohup", "timeout", "watch", "nice", "curl",
+    "poweroff", "halt", "kill", "pkill", "killall", "crontab", "umount", "mkfs", "fdisk", "parted",
+    "wipefs", "perl", "python", "python3", "env", "nohup", "watch", "gawk", "mawk", "nawk", "setpci", "nice", "curl",
     "wget", "scp", "ssh", "rsync", "apt", "apt-get", "dpkg", "opkg", "yum", "dnf", "pip", "npm", "patch",
     "vi", "vim", "nano", "ed", "less", "more", "trap", "alias", "export", "unset", "read", "cd", "pushd",
 })
@@ -520,7 +536,8 @@ _NEVER_WORDS = {
     "qm": {"set", "start", "stop", "shutdown", "reboot", "destroy", "create", "migrate", "snapshot", "rollback",
            "delsnapshot", "resize", "move-disk", "move_disk", "unlink", "reset", "suspend", "resume", "clone",
            "template", "importdisk", "disk", "unlock", "sendkey", "monitor", "terminal", "vncproxy", "file-write",
-           "set-user-password", "fsfreeze-freeze", "fsfreeze-thaw", "fstrim", "shutdown"},
+           "set-user-password", "fsfreeze-freeze", "fsfreeze-thaw", "fstrim", "shutdown", "suspend-disk",
+           "suspend-ram", "suspend-hybrid", "exec-status"},
     "pct": {"set", "start", "stop", "shutdown", "reboot", "destroy", "create", "migrate", "snapshot", "rollback",
             "delsnapshot", "resize", "move-volume", "unlock", "restore", "clone", "template", "push", "pull",
             "enter", "console", "mount", "unmount", "fsck", "fstrim"},
@@ -528,7 +545,15 @@ _NEVER_WORDS = {
                   "daemon-reload", "set-property", "edit", "isolate", "poweroff", "reboot", "halt", "reset-failed",
                   "try-restart", "reload-or-restart", "link", "preset", "revert", "set-default", "set-environment",
                   "import-environment", "suspend", "hibernate", "default", "rescue", "emergency"},
-    "ip": {"add", "del", "delete", "change", "replace", "set", "flush", "append", "prepend", "restore", "exec"},
+    "ip": {"add", "del", "delete", "change", "replace", "set", "flush", "append", "prepend", "restore", "exec",
+           "monitor", "netns", "-b", "-batch", "-force"},
+    "bridge": {"add", "del", "delete", "replace", "set", "flush", "append", "monitor", "-b", "-batch", "-force"},
+    "pvesh": {"set", "create", "delete", "post", "put"},
+    "pvesm": {"add", "remove", "set", "alloc", "free", "import", "export", "prune-backups"},
+    "pvecm": {"add", "addnode", "delnode", "create", "expected", "updatecerts", "keygen", "qdevice", "mtunnel"},
+    "ha-manager": {"add", "remove", "set", "migrate", "relocate", "crm-command", "groupadd", "groupremove",
+                   "groupset"},
+    "lshw": {"-dump", "--dump", "-X"},
     "pihole": {"-g", "-up", "-r", "enable", "disable", "restartdns", "-a", "-b", "-w", "-wild", "--regex",
                "--white-regex", "--wild", "-l", "logging", "arpflush", "reloaddns", "updateGravity", "updatePihole",
                "uninstall", "checkout", "-d", "flush"},
@@ -547,10 +572,276 @@ _NEVER_LONG = {
     "ss": ("--kill",),
     "date": ("--set",),
     "ping": ("--flood",),
-    "sort": ("--output",),
+    "sort": ("--output", "--compress-program"),
     "tail": ("--follow",),
+    "dmesg": ("--clear", "--read-clear", "--console-off", "--console-on", "--console-level", "--follow",
+              "--follow-new"),
+    "blkid": ("--cache-file", "--garbage-collect", "--write-cache"),
+    "findmnt": ("--poll",),
+    "sensors": ("--set",),
+    "smartctl": ("--test", "--smart", "--abort", "--offlineauto", "--saveauto", "--set", "--captive"),
+    "ethtool": ("--change", "--features", "--offload", "--pause", "--coalesce", "--set", "--reset", "--flash",
+                "--negotiate", "--identify", "--test", "--config-n", "--cable-test", "--monitor", "--get-dump",
+                "--per-queue"),
 }
-_NEVER_SHORT = {"journalctl": "f", "ss": "K", "date": "s", "ping": "f", "sort": "o", "tail": "fF", "hostname": "bF"}
+_NEVER_SHORT = {"journalctl": "f", "ss": "K", "date": "s", "ping": "f", "sort": "o", "tail": "fF", "hostname": "bF",
+                "dmesg": "CcDEnwW", "blkid": "cgw", "findmnt": "p", "sensors": "s", "smartctl": "tsXoSC",
+                "ethtool": "sKACGLEfrptUNXWwQ", "lsof": "Dr"}
+# Short options that take a value: in a cluster like `-lerr` the rest is the value, not more options.
+_SHORT_VALUE = {"dmesg": "Fflns", "smartctl": "dTbrnsoSlvPtFBfqg"}
+
+
+def _short_hits(name: str, arg: str, letters: str) -> str:
+    """The never-allowed letters used in a short option cluster."""
+    hits = ""
+    for c in arg[1:]:
+        if c in letters:
+            hits += c
+        if c in _SHORT_VALUE.get(name, ""):
+            break
+    return hits
+
+
+def _long_hit(arg: str, never: tuple[str, ...]) -> bool:
+    """--opt[=v] is never-allowed, also abbreviated (getopt takes unique prefixes: --out = --output)."""
+    opt = arg[2:].split("=", 1)[0]
+    if not opt:
+        return False
+    return any(n[2:].startswith(opt) or opt.startswith(n[2:]) for n in never)
+
+
+# ---- awk and sed: read-only programs only ---------------------------------------------------------
+
+def _awk_strip_strings(prog: str) -> str:
+    out, i = [], 0
+    while i < len(prog):
+        c = prog[i]
+        if c == '"':
+            j = i + 1
+            while j < len(prog) and prog[j] != '"':
+                j += 2 if prog[j] == "\\" else 1
+            out.append('""')
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _awk_reason(argv: list[str]) -> str:
+    """awk only with -F/-v and a program that runs nothing and writes nothing."""
+    i, prog = 1, None
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if a in {"-F", "-v"}:
+            i += 2
+            continue
+        if a.startswith(("-F", "-v")) and len(a) > 2:
+            i += 1
+            continue
+        if a.startswith("-") and a != "-":
+            return f"awk {a} is not allowed (only -F and -v; no -f program files)"
+        break
+    if i >= len(argv):
+        return "awk without a program"
+    prog = argv[i]
+    if "/inet" in prog or "@" in prog:
+        return "awk program uses network files or @include/@load/indirect calls"
+    code = _awk_strip_strings(prog)
+    if re.search(r"\bsystem\b", code):
+        return "awk system() runs commands"
+    single_pipe = re.search(r"(?<!\|)\|(?!\|)", code)
+    if single_pipe and re.search(r"\bgetline\b", code):
+        return "awk getline from a command"
+    first_print = re.search(r"\bprintf?\b", code)
+    if first_print:
+        after = code[first_print.start():]
+        if re.search(r">(?!=)", after) or re.search(r"(?<!\|)\|(?!\|)", after):
+            return "awk print with > or | (redirect or pipe) is not allowed"
+    return ""
+
+
+_SED_FLAGS = set("nErsuz")
+_SED_LONG = {"--quiet", "--silent", "--regexp-extended", "--posix", "--debug", "--sandbox", "--null-data",
+             "--zero-terminated", "--separate", "--unbuffered"}
+
+
+def _sed_script_reason(script: str) -> str:
+    """Walk a sed script; refuse w/W/e commands, s///w and s///e, and anything not understood."""
+    i, n = 0, len(script)
+
+    def regex_end(j: int, delim: str) -> int:
+        while j < n and script[j] != delim:
+            if script[j] == "\\":
+                j += 1
+            elif script[j] == "\n":
+                raise ValueError("newline in a regex")
+            j += 1
+        if j >= n:
+            raise ValueError("unterminated regex")
+        return j + 1
+
+    def address(j: int) -> int:
+        if j < n and script[j] == "/":
+            j = regex_end(j + 1, "/")
+        elif j + 1 < n and script[j] == "\\":
+            j = regex_end(j + 2, script[j + 1])
+        elif j < n and script[j] == "$":
+            j += 1
+        else:
+            m = re.match(r"\d+(~\d+)?", script[j:])
+            if not m:
+                return j
+            j += m.end()
+        while j < n and script[j] in "IM":
+            j += 1
+        return j
+
+    try:
+        while i < n:
+            c = script[i]
+            if c in " \t\n;":
+                i += 1
+                continue
+            if c == "#":
+                while i < n and script[i] != "\n":
+                    i += 1
+                continue
+            i = address(i)
+            if i < n and script[i] == ",":
+                i += 1
+                m = re.match(r"[+~]\d+", script[i:])
+                i = i + m.end() if m else address(i)
+            while i < n and script[i] in " \t!":
+                i += 1
+            if i >= n:
+                return "sed address without a command"
+            c = script[i]
+            i += 1
+            if c in "{}=dDgGhHnNpPxzF":
+                continue
+            if c in "qQlL":
+                m = re.match(r"\s*\d*", script[i:])
+                i += m.end()
+                continue
+            if c in ":btT":
+                while i < n and script[i] not in ";\n}":
+                    i += 1
+                continue
+            if c in "aic":
+                while i < n and script[i] != "\n":
+                    i += 2 if script[i] == "\\" else 1
+                continue
+            if c in "rR":
+                while i < n and script[i] != "\n":
+                    i += 1
+                continue
+            if c in "sy":
+                if i >= n or script[i] in "\\\n":
+                    return f"sed {c} with a bad delimiter"
+                d = script[i]
+                i = regex_end(i + 1, d)
+                i = regex_end(i, d)
+                if c == "s":
+                    m = re.match(r"[gpiImM0-9]*", script[i:])
+                    i += m.end()
+                    if i < n and script[i] in "we":
+                        return "sed s///w or s///e writes a file or runs a command"
+                continue
+            if c in "wWe":
+                return f"sed {c} command writes a file or runs a command"
+            return f"sed command {c!r} is not allowed"
+    except ValueError as exc:
+        return f"sed script: {exc}"
+    return ""
+
+
+def _sed_reason(argv: list[str]) -> str:
+    """sed without -i/-f and with scripts that only print (no w, W, e, s///w, s///e)."""
+    scripts: list[str] = []
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if a in _SED_LONG:
+            i += 1
+            continue
+        if a.startswith("--expression"):
+            if a.startswith("--expression="):
+                scripts.append(a.split("=", 1)[1])
+                i += 1
+            elif a == "--expression" and i + 1 < len(argv):
+                scripts.append(argv[i + 1])
+                i += 2
+            else:
+                return f"sed {a} is not allowed"
+            continue
+        if a.startswith("--"):
+            return f"sed {a} is not allowed"
+        if a.startswith("-") and a != "-":
+            j = 1
+            while j < len(a):
+                c = a[j]
+                if c == "e":
+                    if j + 1 < len(a):
+                        scripts.append(a[j + 1 :])
+                    elif i + 1 < len(argv):
+                        i += 1
+                        scripts.append(argv[i])
+                    else:
+                        return "sed -e without a script"
+                    break
+                if c not in _SED_FLAGS:
+                    return f"sed -{c} is not allowed (no -i in-place edits, no -f script files)"
+                j += 1
+            i += 1
+            continue
+        break
+    if not scripts:
+        if i >= len(argv):
+            return "sed without a script"
+        scripts.append(argv[i])
+    for script in scripts:
+        why = _sed_script_reason(script)
+        if why:
+            return why
+    return ""
+
+
+def _uniq_reason(argv: list[str]) -> str:
+    operands, i, after = [], 1, False
+    while i < len(argv):
+        a = argv[i]
+        if after or a == "-" or not a.startswith("-"):
+            operands.append(a)
+        elif a == "--":
+            after = True
+        elif a in {"-f", "-s", "-w"}:
+            i += 1
+        i += 1
+    return "uniq with an output file writes it" if len(operands) > 1 else ""
+
+
+def _special(argv: list[str]) -> str:
+    name = argv[0]
+    if name == "awk":
+        return _awk_reason(argv)
+    if name == "sed":
+        return _sed_reason(argv)
+    if name == "uniq":
+        return _uniq_reason(argv)
+    if name == "mount" and len(argv) > 1:
+        return "mount with arguments changes mounts (only plain `mount` lists them)"
+    if name == "top" and sum(1 for a in argv[1:] if re.fullmatch(r"-[A-Za-z]*n.*", a)) > 1:
+        return "top with a second -n"
+    if name == "lsof" and any(a.startswith("+") and "r" in a for a in argv[1:]):
+        return "lsof +r repeats forever"
+    return ""
 
 
 def _never(argv: list[str]) -> str:
@@ -566,14 +857,14 @@ def _never(argv: list[str]) -> str:
     if bad:
         return f"{name} {bad} changes state"
     for arg in head[1:]:
-        if arg.startswith("--") and arg.startswith(_NEVER_LONG.get(name, ("\0",))):
+        if arg.startswith("--") and _long_hit(arg, _NEVER_LONG.get(name, ())):
             return f"{name} {arg} is not read-only"
         letters = _NEVER_SHORT.get(name, "")
-        if letters and arg.startswith("-") and not arg.startswith("--") and any(c in arg[1:] for c in letters):
+        if letters and arg.startswith("-") and not arg.startswith("--") and _short_hits(name, arg, letters):
             return f"{name} {arg} is not read-only"
     if name == "hostname" and any(not a.startswith("-") for a in argv[1:]):
         return "hostname with an argument sets the hostname"
-    return ""
+    return _special(argv)
 
 
 @lru_cache(maxsize=64)
@@ -587,7 +878,7 @@ def compile_rules(rules: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
         for i, token in enumerate(tokens):
             if token in {"...", "<cmd>"} and i != len(tokens) - 1:
                 ok = False
-            if token.startswith("<") and token not in {"<id>", "<arg>", "<cmd>"}:
+            if token.startswith("<") and token not in {"<id>", "<arg>", "<cmd>", "<dur>"}:
                 ok = False
         if ok:
             out.append(tokens)
@@ -735,6 +1026,9 @@ def _match(rule: tuple[str, ...], argv: list[str], rules: tuple[tuple[str, ...],
         arg = argv[i]
         if token == "<id>":
             if not arg.isdigit():
+                return False
+        elif token == "<dur>":
+            if not re.fullmatch(r"\d+(\.\d+)?[smhd]?", arg):
                 return False
         elif token == "<arg>":
             if arg.startswith("-"):
