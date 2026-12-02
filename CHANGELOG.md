@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.4 (2026-12-02)
+
+The built-in SSH read-only allowlist covers common diagnostics; writing variants still ask.
+
+### Added
+
+- **Read-only diagnostics on the built-in list:** `lspci`, `lsusb`, `lsblk`, `blkid`, `lsmod`, `modinfo`, `dmesg` (reading only), `lsof`, `lscpu`, `lshw`, `findmnt`, `mount` (no arguments), `top -b -n1`, `sensors`, `smartctl -a|-i|-H|-x|-A|--scan`, `ethtool` (show options), `ip … show/addr/link/route/neigh/rule` (also `-s/-d/-j`, `route get`), `bridge link|fdb|vlan show`, `pvesh get`, `pvesm status|list`, `pvecm status|nodes`, `ha-manager status`, `qm guest cmd <id> info|ping|get-osinfo|network-get-interfaces|get-fsinfo|get-memory-blocks|…` (read commands only), `qm agent <id> ping`, `zfs get`, `lvs`/`vgs`/`pvs`, `sort`, `uniq`, `jq`, `readlink`, `realpath`.
+- **`awk` and `sed` with read-only programs:** awk only with `-F`/`-v` and a program without `system()`, `getline` from a command, `print`/`printf` redirects or pipes, `@include`/`@load` or `/inet`; sed only with `-n -E -r -s -u -z -e` and scripts without `w`/`W`/`e` commands or `s///w`/`s///e` flags (no `-i`, no `-f`). Scripts are parsed, not pattern-matched.
+- **`timeout <n> <cmd>`** (also `-k <n>`): allowed when the inner command is itself on the list.
+- New rule placeholder `<dur>` (a duration like `5`, `10s`, `1.5m`).
+
+### Changed
+
+- Writing and never-ending options are refused per command: `dmesg -C/-c/-D/-E/-n/--console-*/-w`, `smartctl -t/-s/-X/-o/-S/--set`, `ethtool -s/-K/-A/-C/-G/-L/-E/-f/-r/-p/-t/-U/-N/-X/-W/-w/-Q/--set-*`, `sensors -s`, `blkid -c/-g/-w`, `lshw -dump`, `findmnt --poll`, `lsof -r/+r/-D`, `uniq IN OUT`, `sort --compress-program`, `ip … monitor/netns/-batch`, `bridge … add/del/set/flush`, `pvesh set/create/delete`, `qm guest cmd fsfreeze-*/suspend-*`, `mount` with arguments.
+- Long options are refused also when abbreviated (getopt accepts unique prefixes: `sort --out=f`, `tail --fol`, `journalctl --vac=1M` asked nothing before).
+- Short option clusters with a value (`dmesg -lerr`, `smartctl -dsat`) are read like getopt reads them.
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.4` (or `:latest`): `docker compose pull && docker compose up -d --no-build` with the existing `.env`. Recreating the container stops running jobs; do it when none are open. Hosts with their own `SSH_READONLY_COMMANDS`/`SSH_READONLY_HOSTS` without `@default` keep their lists.
+
 ## 0.7.3 (2026-12-02)
 
 SSH approvals show what really runs, and read-only commands no longer need one.

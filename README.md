@@ -35,7 +35,7 @@ CURSOR_MODEL=composer-2.5
 ```yaml
 services:
   agent-worker:
-    image: ghcr.io/domdus/agent-worker:latest   # or pin a version, e.g. :0.7.3
+    image: ghcr.io/domdus/agent-worker:latest   # or pin a version, e.g. :0.7.4
     container_name: agent-worker
     env_file: .env
     ports:
@@ -673,14 +673,24 @@ The agents are told (built-in instructions, all engines) to keep SSH commands hu
 
 Commands that only read run on approval hosts without asking. They still appear in the job, as a `tool` event "auto-approved read-only: ssh root@proxmox: qm list" (`auto_approved: "read-only"`). Everything else asks as before. Turn it off with `SSH_READONLY_ENABLED=false`.
 
-The built-in list is deliberately small: `qm list|config <id>|status <id>|pending <id>`, `qm guest exec <id> -- <cmd>` (the inner command must be on the list too; `sh -c '…'` is checked as a script), `pct list|config|status`, `pct exec <id> -- <cmd>`, `pveversion`, `pvesm status`, `zpool status|list`, `zfs list`, `docker ps|inspect|logs|images|info|version`, `docker stats --no-stream`, `docker compose ps|logs`, `cat`, `ls`, `head`, `tail`, `grep`, `wc`, `stat`, `echo`, `cut`, `tr`, `md5sum`/`sha256sum`, `df`, `du`, `free`, `uptime`, `uname`, `id`, `whoami`, `hostname` (no argument), `date` (no `-s`), `ps`, `lsblk`, `lscpu`, `lsusb`, `lspci`, `sensors`, `ip a|addr|route|link|neigh [show]`, `ss`, `netstat`, `systemctl status|is-active|is-enabled|is-failed|list-units|list-timers|show|cat`, `journalctl`, `pihole -q|status|-v`, `uci show|get`, `nslookup`, `dig`, `host`, `ping -c <n>`. Read-only does not mean harmless to show: `cat /etc/shadow` is read-only. Narrow the list per host if that matters.
+The built-in list is deliberately conservative:
+
+- **Proxmox:** `qm list|config <id>|status <id>|pending <id>`, `qm guest cmd <id> info|ping|get-osinfo|network-get-interfaces|get-fsinfo|get-memory-blocks|get-memory-block-info|get-host-name|get-time|get-timezone|get-users|get-vcpus` (no `fsfreeze-*`, `shutdown`, `suspend-*`, `fstrim`), `qm agent <id> ping`, `qm guest exec <id> -- <cmd>` (the inner command must be on the list too; `sh -c '…'` is checked as a script), `pct list|config|status`, `pct exec <id> -- <cmd>`, `pveversion`, `pvesh get …` (only `get`), `pvesm status|list <storage>`, `pvecm status|nodes`, `ha-manager status`, `zpool status|list`, `zfs list|get`, `lvs`, `vgs`, `pvs`.
+- **Containers:** `docker ps|inspect|logs|images|info|version`, `docker stats --no-stream`, `docker compose ps|logs`.
+- **Hardware and kernel:** `lspci`, `lsusb`, `lsblk`, `blkid` (no `-c/-g/-w`), `lsmod`, `modinfo`, `dmesg` (reading only: `-T`, `-l/--level`, `-H`, `-x`, …; never `-C/-c/--clear/--read-clear`, `-D/-E/-n/--console-*`, `-w/-W/--follow`), `lscpu`, `lshw` (no `-dump`), `sensors` (no `-s`), `smartctl -a|-i|-H|-x|-A|--scan` (never `-t/--test`, `-s/--smart`, `-X/--abort`, `-o`, `-S`, `--set`), `ethtool <dev>` and its show options (never `-s/-K/-A/-C/-G/-L/-E/-f/-r/-p/-t/-U/-N/-X/-W/-w/-Q`, `--set-*`, `--change`, `--features`, `--reset`, …).
+- **System state:** `findmnt` (no `--poll`), `mount` (no arguments), `uname`, `hostname` (no argument), `id`, `whoami`, `ps`, `top -b -n1`, `lsof` (no `-r/+r`, `-D`), `df`, `du`, `free`, `uptime`, `date` (no `-s`), `ss`, `netstat`, `systemctl status|is-active|is-enabled|is-failed|list-units|list-timers|show|cat`, `journalctl`.
+- **Network:** `ip a|addr|address|link|route|neigh|rule [show]` with `-br/-s/-d/-j/-4/-6`, `ip route get`, never `add/del/change/replace/set/flush/monitor/netns/-batch`; `bridge link|fdb|vlan [show]`; `pihole -q|status|-v`, `uci show|get`, `nslookup`, `dig`, `host`, `ping -c <n>`.
+- **Files and text:** `cat`, `ls`, `head`, `tail`, `grep`, `wc`, `stat`, `readlink`, `realpath`, `echo`, `cut`, `tr`, `sort` (no `-o/--output`, `--compress-program`), `uniq` (input only, no output file), `jq`, `md5sum`/`sha256sum`, `awk` (only `-F`/`-v` and a program without `system()`, `getline` from a command, `print >`/`>>`/`|`, `@include`/`@load`, `/inet`; no `-f`), `sed` (only `-n -E -r -s -u -z -e` and scripts without `w`/`W`/`e` commands or `s///w`/`s///e`; no `-i`, no `-f`).
+- **`timeout <n> <cmd>`** and `timeout -k <n> <n> <cmd>`, where the command must itself be on the list.
+
+Read-only does not mean harmless to show: `cat /etc/shadow` is read-only. Narrow the list per host if that matters.
 
 The check is strict. The command (and, for `bash -s` and heredocs, every line of the script) is tokenized like a shell would, and the call needs approval as soon as anything is not plainly a listed command:
 
 - no redirections (`>`, `<`, `>>`, heredocs, `|&`), no `$`, `$(…)` or backticks outside single quotes, no subshells, `{…}` groups or brace expansion, no `&` in the background, no `!`, no `VAR=value cmd`, no paths as command names (`/sbin/reboot`), no loops or functions;
 - `|`, `;`, `&&`, `||` and new lines only join commands that are each on the list; comments, blank lines and `set -e`/`set -euo pipefail` are fine;
 - globs only in absolute or `./` paths (`ls /var/log/*.log`), never where they could expand to an option;
-- options and subcommands that write or never end are refused even when a rule would match: `sed`, `tee`, `dd`, `rm`, `xargs`, `eval`, `sudo`, `awk`, … as commands; `docker rm|exec|run|…`, `uci set|commit|delete|…`, `qm|pct set|start|stop|…`, `systemctl restart|enable|…`, `ip … add|del|flush`, `zfs|zpool` changes, `journalctl --vacuum*|--rotate|-f`, `ss -K`, `date -s`, `ping -f`, `tail -f`, `docker logs -f`, `hostname <name>`;
+- options and subcommands that write or never end are refused even when a rule would match: `sed`, `tee`, `dd`, `rm`, `xargs`, `eval`, `sudo`, `awk`, … as commands (`awk` and `sed` only with read-only programs, see above); `docker rm|exec|run|…`, `uci set|commit|delete|…`, `qm|pct set|start|stop|…`, `systemctl restart|enable|…`, `ip … add|del|flush`, `zfs|zpool` changes, `journalctl --vacuum*|--rotate|-f`, `ss -K`, `date -s`, `ping -f`, `tail -f`, `docker logs -f`, `hostname <name>`. Long options count also when abbreviated (`sort --out=` is `--output`);
 - python, perl and other interpreters reading stdin always ask.
 
 Rules: words separated by spaces. A plain word must match exactly; `<id>` matches one number, `<arg>` one argument that is not an option, `...` (last) any further arguments, `<cmd>` (last) a nested command that must itself be on the list. Without `...` the command must match the rule completely.
