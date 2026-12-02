@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+from agent_worker.ssh_review import DEFAULT_READONLY
+
+logger = logging.getLogger(__name__)
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -38,6 +44,57 @@ def _int(name: str, default: int, minimum: int = 0) -> int:
 
 def _patterns(raw: str) -> tuple[str, ...]:
     return tuple(item.strip().lower() for item in raw.replace("\n", ",").split(",") if item.strip())
+
+
+def _rule_list(raw: str) -> list[str]:
+    """Read-only rules from text: one per line or separated by ";"."""
+    return [item.strip() for item in raw.replace("\n", ";").split(";") if item.strip()]
+
+
+def _expand(rules: list[str], base: tuple[str, ...]) -> tuple[str, ...]:
+    out: list[str] = []
+    for rule in rules:
+        if rule.lower() in {"@default", "@defaults"}:
+            out.extend(base)
+        elif rule.lower() not in {"@none", "none"}:
+            out.append(" ".join(rule.split()))
+    return tuple(dict.fromkeys(out))
+
+
+def readonly_commands(raw: str | None) -> tuple[str, ...]:
+    """SSH_READONLY_COMMANDS: unset or empty = the built-in list; "@default" inside it = the built-in list."""
+    if raw is None or not raw.strip():
+        return DEFAULT_READONLY
+    return _expand(_rule_list(raw), DEFAULT_READONLY)
+
+
+def readonly_hosts(raw: str | None, base: tuple[str, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """SSH_READONLY_HOSTS: a JSON object {host pattern: [rules] or "rule; rule"}, inline or a path to a file.
+
+    "@default" in a host's list stands for the global list (SSH_READONLY_COMMANDS); [] = nothing is
+    auto-approved on that host. Patterns are fnmatch on the ssh alias or HostName, first match wins."""
+    text = (raw or "").strip()
+    if not text:
+        return ()
+    if not text.startswith("{"):
+        try:
+            text = Path(text).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.warning("SSH_READONLY_HOSTS: cannot read %s (%s); no per-host rules", raw, exc)
+            return ()
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        logger.warning("SSH_READONLY_HOSTS is not valid JSON (%s); no per-host rules", exc)
+        return ()
+    if not isinstance(data, dict):
+        logger.warning("SSH_READONLY_HOSTS must be a JSON object; no per-host rules")
+        return ()
+    out = []
+    for pattern, value in data.items():
+        items = _rule_list(value) if isinstance(value, str) else [str(v) for v in value or [] if str(v).strip()]
+        out.append((str(pattern).strip().lower(), _expand(items, base)))
+    return tuple(out)
 
 
 def _modern(raw: str) -> str:
@@ -117,6 +174,11 @@ class Settings:
     instructions: str = ""
     # Hosts (fnmatch patterns on the ssh alias or its HostName) where a job pauses for a human first.
     ssh_approval_hosts: tuple[str, ...] = ()
+    # Read-only allowlist (agent_worker.ssh_review): ssh commands on approval hosts that only read run
+    # without asking. ssh_readonly=False turns it off; per-host lists override the global one.
+    ssh_readonly: bool = True
+    ssh_readonly_commands: tuple[str, ...] = DEFAULT_READONLY
+    ssh_readonly_hosts: tuple[tuple[str, tuple[str, ...]], ...] = ()
     # Let MCP callers approve with the agent_approve tool. Off: the calling model could approve itself.
     approval_tool: bool = False
     # Claude Code (claude-agent-sdk): a Claude Plan token (sk-ant-oat…, `claude setup-token`) or an
@@ -176,6 +238,18 @@ class Settings:
                 return True
         return False
 
+    def readonly_rules(self, *names: str) -> tuple[str, ...]:
+        """The read-only rules for a host (its first matching SSH_READONLY_HOSTS entry, else the global list)."""
+        from fnmatch import fnmatchcase
+
+        if not self.ssh_readonly:
+            return ()
+        values = [(name or "").strip().lower() for name in names if (name or "").strip()]
+        for pattern, rules in self.ssh_readonly_hosts:
+            if any(fnmatchcase(value, pattern) for value in values):
+                return rules
+        return self.ssh_readonly_commands
+
     def open_without_token(self) -> bool:
         """Only a worker bound to loopback may answer without WORKER_TOKEN."""
         return self.host in LOOPBACK_HOSTS
@@ -195,6 +269,7 @@ class Settings:
         single = os.environ.get("WORKSPACE_DIR", "").strip()
         configured = os.environ.get("MCP_CONFIG_PATH", "").strip()
         codex_home = os.environ.get("CODEX_HOME", "").strip()
+        readonly = readonly_commands(os.environ.get("SSH_READONLY_COMMANDS"))
         return cls(
             data_dir=data_dir,
             workspaces_dir=workspaces_dir,
@@ -230,6 +305,9 @@ class Settings:
             instructions=os.environ.get("WORKER_INSTRUCTIONS", "").strip(),
             ssh_approval_hosts=_patterns(os.environ.get("SSH_APPROVAL_HOSTS", "")),
             approval_tool=_bool("APPROVAL_TOOL", False),
+            ssh_readonly=_bool("SSH_READONLY_ENABLED", True),
+            ssh_readonly_commands=readonly,
+            ssh_readonly_hosts=readonly_hosts(os.environ.get("SSH_READONLY_HOSTS"), readonly),
             claude_oauth_token=os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip(),
             anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", "").strip(),
             claude_model=os.environ.get("CLAUDE_MODEL", "").strip() or DEFAULT_CLAUDE_MODEL,

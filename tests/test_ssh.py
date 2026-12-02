@@ -19,6 +19,7 @@ from mcp import types as mtypes
 from agent_worker.app import create_app
 from agent_worker.jobs import JobError, JobManager, JobRequest, Store
 from agent_worker.mcp_server import build_mcp
+from agent_worker import ssh_review
 from agent_worker.remote_guard import parse_ssh, scp_hosts
 from agent_worker.ssh_setup import BIN_DIR, setup_ssh
 
@@ -209,7 +210,9 @@ async def test_guard_endpoint_and_approve_api(settings, engine):
         state = (await http.get(f"/jobs/{job['id']}")).json()
         assert state["status"] == "input_required" and state["approval"]["command"] == "rm -rf /tmp/x"
         assert (await http.post(f"/jobs/{job['id']}/approve", json={"approve": True})).status_code == 200
-        assert (await call).json() == {"allow": True, "reason": ""}
+        reply = (await call).json()
+        assert reply["allow"] is True and reply["reason"] == ""
+        assert reply["digest"] == ssh_review.digest("ssh", "prod", "prod", "", "rm -rf /tmp/x", None)
         assert (await http.post(f"/jobs/{job['id']}/approve", json={"approve": True})).status_code == 409
         engine.gate.set()
         done = (await http.get(f"/jobs/{job['id']}", params={"wait": 5})).json()
@@ -302,11 +305,14 @@ async def test_openai_chat_pauses_and_continues(settings, engine):
 class _Worker(BaseHTTPRequestHandler):
     calls: list = []
     allow = True
+    digest: str | None = None
 
     def do_POST(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         _Worker.calls.append(body)
-        reply = json.dumps({"allow": _Worker.allow, "reason": "" if _Worker.allow else "nope"}).encode()
+        digest = _Worker.digest if _Worker.digest is not None else body.get("digest")
+        reply = json.dumps({"allow": _Worker.allow, "reason": "" if _Worker.allow else "nope",
+                            "digest": digest if _Worker.allow else ""}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
@@ -333,6 +339,7 @@ def fake_world(tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     _Worker.calls = []
     _Worker.allow = True
+    _Worker.digest = None
     env = {
         **os.environ,
         "PATH": f"{BIN_DIR}{os.pathsep}{real}{os.pathsep}{os.environ['PATH']}",

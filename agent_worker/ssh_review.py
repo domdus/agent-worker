@@ -1,0 +1,815 @@
+"""What an ssh call really runs, for the human who approves it, and which calls are read-only.
+
+The guard (agent_worker.remote_guard) sends the remote command and, when that command reads code from
+stdin (`bash -s`, `python3 -`, a heredoc to the login shell, ...), the exact stdin bytes. This module
+- describes the call for the approval question: the command, the script from stdin, nested `sh -c`
+  commands (also inside `qm guest exec` / `pct exec`), and what base64 / hex / printf escapes decode to;
+- decides whether a call is read-only by a strict allowlist (SSH_READONLY_COMMANDS, SSH_READONLY_HOSTS),
+  so it can run on an approval host without asking;
+- computes the digest that binds an approval to exactly the command and stdin that run.
+
+Decoding is for display only: what runs is always the bytes that were sent and approved.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import gzip
+import hashlib
+import json
+import logging
+import re
+import shlex
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
+
+# Most stdin the guard buffers for review (it refuses larger stdin on approval hosts).
+STDIN_LIMIT = 64 * 1024
+# The approval message shows at most this much of each block; the rest is in GET /jobs/{id} and the events.
+SHOW_LINES = 60
+SHOW_CHARS = 4000
+
+SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh"})
+_INTERP = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby|node|php)$")
+
+
+# ---- the digest an approval is bound to ---------------------------------------------------------
+
+
+def digest(tool: str, alias: str, hostname: str, user: str, command: str, stdin: bytes | None) -> str:
+    """sha256 over the call: what a human approves is exactly what runs. Same function in remote_guard."""
+    stdin_sha = hashlib.sha256(stdin).hexdigest() if stdin is not None else None
+    head = json.dumps([tool, alias, hostname, user, command, stdin_sha], separators=(",", ":"))
+    return hashlib.sha256(head.encode()).hexdigest()
+
+
+# ---- decoding hidden content (display only) -----------------------------------------------------
+
+_B64_HINT = re.compile(
+    r"\bbase64\b[^|;&\n]*?(?:\s-[a-zA-Z]*[dD][a-zA-Z]*\b|\s--decode\b)"
+    r"|b64decode|frombase64|FromBase64String|decode_base64|\bopenssl\b[^|;&\n]*\b(?:base64|enc)\b[^|;&\n]*\s-d\b",
+    re.I,
+)
+_HEX_HINT = re.compile(r"\bxxd\b[^|;&\n]*\s-[a-z]*r|\bunhexlify\b|bytes\.fromhex", re.I)
+_ESC_HINT = re.compile(r"\\x[0-9a-fA-F]{2}|\\0?[0-7]{3}")
+_B64_TOKEN = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
+_HEX_TOKEN = re.compile(r"(?:[0-9a-fA-F]{2}){8,}")
+_ESCAPED = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\0?[0-7]{1,3}|\\[abfnrtv\\'\"]|[^\s'\"\\])+")
+_ESC_COUNT = re.compile(r"\\x[0-9a-fA-F]{2}|\\0?[0-7]{1,3}")
+
+
+@dataclass
+class Decoded:
+    encoding: str
+    text: str
+
+
+def _as_text(raw: bytes) -> str | None:
+    """raw as text when it looks like text (UTF-8, mostly printable), gunzipped first if it is gzip."""
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)[: 4 * STDIN_LIMIT]
+        except (OSError, EOFError, ValueError):
+            return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text.strip():
+        return None
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\r\t")
+    return text if printable / len(text) >= 0.95 else None
+
+
+def _b64(token: str) -> str | None:
+    if re.fullmatch(r"[a-z/._-]+", token) or re.fullmatch(r"[A-Z/._-]+", token):
+        return None  # a path or a plain word, not base64
+    padded = token + "=" * (-len(token) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            raw = decoder(padded.encode()) if decoder is base64.urlsafe_b64decode else decoder(padded, validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        text = _as_text(raw)
+        if text is not None:
+            return text
+    return None
+
+
+def _unescape(run: str) -> str | None:
+    out = bytearray()
+    i = 0
+    simple = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, "'": 39, '"': 34}
+    while i < len(run):
+        ch = run[i]
+        if ch == "\\" and i + 1 < len(run):
+            nxt = run[i + 1]
+            if nxt == "x":
+                out.append(int(run[i + 2 : i + 4], 16))
+                i += 4
+                continue
+            octal = re.match(r"0?[0-7]{1,3}", run[i + 1 :])
+            if octal:
+                out.append(int(octal.group(0), 8) & 0xFF)
+                i += 1 + len(octal.group(0))
+                continue
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+        out.extend(ch.encode())
+        i += 1
+    return _as_text(bytes(out))
+
+
+def decode_hidden(text: str, depth: int = 0) -> tuple[list[Decoded], list[str]]:
+    """What base64, hex and printf escapes in text decode to (display only), and what could not be decoded."""
+    found: list[Decoded] = []
+    undecodable: list[str] = []
+    if depth > 3 or not text:
+        return found, undecodable
+    seen: set[str] = set()
+
+    def add(encoding: str, plain: str) -> None:
+        if plain in seen:
+            return
+        seen.add(plain)
+        found.append(Decoded(encoding, plain))
+        more, bad = decode_hidden(plain, depth + 1)
+        found.extend(Decoded(f"{d.encoding} (inside {encoding})", d.text) for d in more)
+        undecodable.extend(bad)
+
+    b64_hint = bool(_B64_HINT.search(text))
+    hits = 0
+    for match in _B64_TOKEN.finditer(text):
+        token = match.group(0)
+        if not b64_hint and len(token) < 80:
+            continue  # without a decoder in sight, only long opaque strings are worth a try
+        plain = _b64(token)
+        if plain is not None:
+            hits += 1
+            add("base64", plain)
+    if b64_hint and not hits:
+        undecodable.append("base64")
+    if _HEX_HINT.search(text):
+        hex_hits = 0
+        for match in _HEX_TOKEN.finditer(text):
+            try:
+                plain = _as_text(bytes.fromhex(match.group(0)))
+            except ValueError:
+                plain = None
+            if plain is not None:
+                hex_hits += 1
+                add("hex", plain)
+        if not hex_hits:
+            undecodable.append("hex")
+    if _ESC_HINT.search(text):
+        for match in _ESCAPED.finditer(text):
+            run = match.group(0)
+            if len(_ESC_COUNT.findall(run)) >= 4:
+                plain = _unescape(run)
+                if plain is not None:
+                    add("printf escapes", plain)
+    return found, list(dict.fromkeys(undecodable))
+
+
+# ---- nested commands (sh -c '...', qm guest exec, pct exec) -------------------------------------
+
+
+def _words(text: str) -> list[str] | None:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>()")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def nested_commands(text: str, depth: int = 0) -> list[tuple[str, str]]:
+    """(via, inner command) for every `sh -c '...'` in text, also inside qm guest exec / pct exec / docker exec."""
+    out: list[tuple[str, str]] = []
+    words = _words(text) if depth <= 3 else None
+    if not words:
+        return out
+    for i, word in enumerate(words):
+        name = word.rsplit("/", 1)[-1]
+        if name not in SHELLS or i + 2 >= len(words):
+            continue
+        flag = words[i + 1]
+        if not (flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]):
+            continue
+        inner = words[i + 2]
+        via = f"{name} {flag}"
+        before = " ".join(words[max(0, i - 8) : i])
+        found = re.search(r"\b(qm guest exec|pct exec)\s+(\S+)", before) or re.search(
+            r"\b(docker exec)\s+(?:-\S+\s+)*(\S+)", before)
+        if found:
+            via = f"{found.group(1)} {found.group(2)} → {via}"
+        out.append((via, inner))
+        out.extend(nested_commands(inner, depth + 1))
+    return out
+
+
+# ---- the review of one call ---------------------------------------------------------------------
+
+
+def stdin_reader(command: str) -> str:
+    """"script" when the remote command runs code from stdin, "data" when it writes stdin to a file,
+    "" otherwise. An empty command with stdin is a script for the remote login shell."""
+    if not command.strip():
+        return "script"
+    words = _words(command)
+    if words is None:
+        return ""
+    return _reader(words, 0)
+
+
+_SEP = {";", "&&", "||", "|", "&", "\n", "(", ")"}
+
+
+def _strip_wrappers(seg: list[str]) -> list[str]:
+    """sudo / doas / env / exec / nohup in front of the real command, and pct/docker exec targets."""
+    seg = list(seg)
+    changed = True
+    while seg and changed:
+        changed = False
+        head = seg[0].rsplit("/", 1)[-1]
+        if head in {"sudo", "doas", "exec", "nohup", "command", "nice", "time"}:
+            seg = seg[1:]
+            while seg and seg[0].startswith("-"):
+                takes = seg[0] in {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}
+                seg = seg[2:] if takes else seg[1:]
+            changed = True
+        elif head == "env":
+            seg = seg[1:]
+            while seg and (seg[0].startswith("-") or "=" in seg[0]):
+                seg = seg[1:]
+            changed = True
+        elif seg[:2] == ["pct", "exec"] and "--" in seg:
+            seg = seg[seg.index("--") + 1 :]
+            changed = True
+        elif head == "docker" and len(seg) > 1 and seg[1] == "exec":
+            rest = seg[2:]
+            while rest and rest[0].startswith("-"):
+                takes = rest[0] in {"-u", "--user", "-e", "--env", "-w", "--workdir", "--env-file"}
+                rest = rest[2:] if takes else rest[1:]
+            seg = rest[1:]
+            changed = True
+    return seg
+
+
+def _pipelines(words: list[str]) -> list[list[list[str]]]:
+    """Pipelines (split at ; && || & newlines), each a list of simple commands (split at |)."""
+    out: list[list[list[str]]] = [[[]]]
+    for word in words:
+        if word == "|":
+            out[-1].append([])
+        elif word in _SEP or (word and set(word) <= set(";&|()")):
+            out.append([[]])
+        else:
+            out[-1][-1].append(word)
+    return [[seg for seg in pipe if seg] for pipe in out if any(pipe)]
+
+
+def _name(seg: list[str]) -> str:
+    argv = _strip_wrappers(seg)
+    return argv[0].rsplit("/", 1)[-1] if argv else ""
+
+
+def _seg_reader(seg: list[str], depth: int) -> str:
+    """What one simple command does with the stdin it gets: script, decoder, data or ""."""
+    argv = _strip_wrappers(seg)
+    if not argv:
+        return ""
+    name = argv[0].rsplit("/", 1)[-1]
+    args = argv[1:]
+    if name in SHELLS:
+        flags = [a for a in args if a.startswith("-") and not a.startswith("--")]
+        if any("c" in f[1:] for f in flags):
+            idx = next(i for i, a in enumerate(args) if a.startswith("-") and not a.startswith("--") and "c" in a[1:])
+            if idx + 1 < len(args) and depth < 3:
+                return _reader(_words(args[idx + 1]) or [], depth + 1)
+            return ""
+        operands, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in {"-o", "+o", "-O", "+O"}:
+                skip = True
+            elif not a.startswith(("-", "+")):
+                operands.append(a)
+        return "script" if not operands or any("s" in f[1:] for f in flags) else ""
+    if _INTERP.match(name):
+        inline = {"python": "cm", "perl": "eE", "ruby": "e", "node": "ep", "php": "r"}[re.sub(r"[0-9.]", "", name)]
+        if any(set(a[1:]) & set(inline) for a in args if a.startswith("-") and not a.startswith("--")):
+            return ""
+        operands = [a for a in args if not a.startswith("-") or a == "-"]
+        return "script" if not operands or operands[0] == "-" else ""
+    if name in {"base64", "xxd", "openssl", "gunzip", "zcat", "uudecode", "gzip"}:
+        return "decoder" if name == "openssl" or not [a for a in args if not a.startswith("-")] else ""
+    if name in {"cat", "tee", "dd"} and (">" in seg or ">>" in seg or name in {"tee", "dd"}):
+        return "data"
+    return ""
+
+
+def _reader(words: list[str], depth: int) -> str:
+    kind = ""
+    for pipe in _pipelines(words):
+        # Only the first command of a pipeline reads the ssh session's stdin.
+        found = _seg_reader(pipe[0], depth)
+        if found == "script":
+            return "script"
+        if found == "decoder" and any(_name(seg) in SHELLS or _INTERP.match(_name(seg)) for seg in pipe[1:]):
+            return "script"  # stdin is decoded and run
+        if found:
+            kind = kind or "data"
+    return kind
+
+
+@dataclass
+class Review:
+    command: str
+    stdin: bytes | None = None
+    complete: bool = True
+    kind: str = ""
+    script: str | None = None
+    lines: int = 0
+    sha256: str = ""
+    nested: list[tuple[str, str]] = field(default_factory=list)
+    decoded: list[Decoded] = field(default_factory=list)
+    undecodable: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.stdin is not None:
+            out["stdin"] = {
+                "kind": self.kind or "data",
+                "bytes": len(self.stdin),
+                "lines": self.lines,
+                "sha256": self.sha256,
+                "binary": self.script is None,
+                "complete": self.complete,
+            }
+            out["script"] = self.script
+        if self.nested:
+            out["nested"] = [{"via": via, "command": inner} for via, inner in self.nested]
+        if self.decoded:
+            out["decoded"] = [{"encoding": d.encoding, "text": d.text} for d in self.decoded]
+        if self.undecodable:
+            out["undecodable"] = list(self.undecodable)
+        return out
+
+
+def review(command: str, stdin: bytes | None = None, complete: bool = True) -> Review:
+    rev = Review(command=command, stdin=stdin, complete=complete)
+    if stdin is not None:
+        rev.kind = stdin_reader(command) or "data"
+        rev.sha256 = hashlib.sha256(stdin).hexdigest()
+        try:
+            rev.script = stdin.decode("utf-8")
+        except UnicodeDecodeError:
+            rev.script = None
+        if rev.script is not None:
+            rev.lines = rev.script.count("\n") + (0 if rev.script.endswith("\n") or not rev.script else 1)
+    rev.nested = nested_commands(command)
+    texts = [command] + ([rev.script] if rev.script else [])
+    for text in texts:
+        found, bad = decode_hidden(text)
+        rev.decoded.extend(d for d in found if d.text not in {x.text for x in rev.decoded})
+        rev.undecodable.extend(b for b in bad if b not in rev.undecodable)
+    for _, inner in rev.nested:
+        found, bad = decode_hidden(inner)
+        rev.decoded.extend(d for d in found if d.text not in {x.text for x in rev.decoded})
+        rev.undecodable.extend(b for b in bad if b not in rev.undecodable)
+    return rev
+
+
+# ---- the text a human reads ----------------------------------------------------------------------
+
+
+def _fence(text: str) -> str:
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    ticks = "`" * max(3, longest + 1)
+    return f"{ticks}\n{text.rstrip(chr(10))}\n{ticks}"
+
+
+def _clip_block(text: str, max_lines: int, max_chars: int) -> tuple[str, int, bool]:
+    lines = text.splitlines()
+    shown = lines[:max_lines]
+    out = "\n".join(shown)
+    cut = len(lines) > max_lines
+    if len(out) > max_chars:
+        out = out[:max_chars]
+        cut = True
+        shown = out.splitlines()
+    return out, len(shown), cut
+
+
+def describe(approval: dict[str, Any], lang: str = "en", job_id: str = "",
+             max_lines: int = SHOW_LINES, max_chars: int = SHOW_CHARS, fence_alone: bool = False) -> str:
+    """The approval question's detail: command, script from stdin, nested commands, decoded content.
+
+    A plain command with nothing else to show stays unfenced unless fence_alone (markdown chat)."""
+    from agent_worker import i18n
+
+    command = str(approval.get("command") or "").strip()
+    info = approval.get("stdin") or None
+    script = approval.get("script")
+    blocks: list[str] = []
+    if command:
+        blocks.append(_fence(command))
+    elif info:
+        blocks.append(i18n.t(lang, "approval.stdin_shell"))
+    else:
+        blocks.append(i18n.t(lang, "approval.no_command"))
+    for item in approval.get("nested") or []:
+        blocks.append(i18n.t(lang, "approval.nested", via=item.get("via", "sh -c")) + "\n"
+                      + _fence(str(item.get("command") or "")))
+    job = job_id or "{id}"
+    if info:
+        sha = str(info.get("sha256") or "")
+        if info.get("binary") or script is None:
+            blocks.append(i18n.t(lang, "approval.binary", size=info.get("bytes", 0), sha=sha))
+        else:
+            key = "approval.script" if info.get("kind") == "script" else "approval.data"
+            head = i18n.t(lang, key, lines=info.get("lines", 0), size=info.get("bytes", 0), sha=sha[:16])
+            body, shown, cut = _clip_block(str(script), max_lines, max_chars)
+            block = head + "\n" + _fence(body)
+            if cut:
+                block += "\n" + i18n.t(lang, "approval.truncated", shown=shown, lines=info.get("lines", 0),
+                                       sha=sha, job=job)
+            blocks.append(block)
+    for item in approval.get("decoded") or []:
+        body, shown, cut = _clip_block(str(item.get("text") or ""), max_lines, max_chars)
+        block = i18n.t(lang, "approval.decoded", encoding=item.get("encoding", "base64")) + "\n" + _fence(body)
+        if cut:
+            total = str(item.get("text") or "").count("\n") + 1
+            block += "\n" + i18n.t(lang, "approval.truncated", shown=shown, lines=total, sha="-", job=job)
+        blocks.append(block)
+    for encoding in approval.get("undecodable") or []:
+        blocks.append("⚠ " + i18n.t(lang, "approval.undecodable", encoding=encoding))
+    if len(blocks) == 1 and command and not fence_alone:
+        return command
+    return "\n\n".join(blocks)
+
+
+def short_label(command: str, info: dict[str, Any] | None) -> str:
+    """One line for tool events: the command and, with stdin, what came with it."""
+    text = command.strip()
+    if info:
+        what = "script" if info.get("kind") == "script" else "stdin"
+        extra = f"<< {what}: {info.get('lines', 0)} lines, {info.get('bytes', 0)} bytes, sha256 {str(info.get('sha256'))[:12]}"
+        text = f"{text} {extra}" if text else extra
+    return text
+
+
+# ---- the read-only allowlist ---------------------------------------------------------------------
+
+# Conservative: commands that only read. `...` takes any further arguments (each still checked against
+# the never-allowed options below), <id> one number, <arg> one argument that is not an option, <cmd> a
+# nested command that must itself be on the list (`sh -c '...'` is checked as a script).
+DEFAULT_READONLY: tuple[str, ...] = (
+    # Proxmox
+    "qm list ...", "qm config <id> ...", "qm status <id> ...", "qm pending <id>",
+    "qm guest exec <id> -- <cmd>", "qm guest cmd <id> get-osinfo", "qm guest cmd <id> network-get-interfaces",
+    "pct list", "pct config <id> ...", "pct status <id> ...", "pct exec <id> -- <cmd>",
+    "pveversion ...", "pvesm status ...", "zpool status ...", "zpool list ...", "zfs list ...",
+    # containers
+    "docker ps ...", "docker inspect ...", "docker logs ...", "docker images ...", "docker stats --no-stream ...",
+    "docker compose ps ...", "docker compose logs ...", "docker version ...", "docker info ...",
+    # files and text (read only)
+    "cat ...", "ls ...", "head ...", "tail ...", "grep ...", "egrep ...", "fgrep ...", "wc ...", "stat ...",
+    "echo ...", "readlink ...", "realpath ...", "md5sum ...", "sha256sum ...", "cut ...", "tr ...",
+    # system state
+    "df ...", "du ...", "free ...", "uptime ...", "uname ...", "whoami", "id ...", "hostname", "hostname -f",
+    "hostname -I", "hostname -i", "hostnamectl", "hostnamectl status", "date", "ps ...", "lsblk ...",
+    "lscpu ...", "lsusb ...", "lspci ...", "nproc", "sensors ...", "pwd", "true",
+    "ip a", "ip addr", "ip -br a", "ip -br addr", "ip -br link", "ip -4 a", "ip -6 a", "ip a show ...",
+    "ip addr show ...", "ip r", "ip route", "ip route show ...", "ip -6 route", "ip link", "ip link show ...",
+    "ip neigh", "ip neigh show ...",
+    "ss ...", "netstat ...",
+    "systemctl status ...", "systemctl is-active ...", "systemctl is-enabled ...", "systemctl is-failed ...",
+    "systemctl list-units ...", "systemctl list-timers ...", "systemctl show ...", "systemctl cat ...",
+    "journalctl ...",
+    # DNS and network checks
+    "pihole -q ...", "pihole status", "pihole -v", "uci show ...", "uci get ...",
+    "nslookup <arg> ...", "dig ...", "host <arg> ...", "ping -c <id> ...",
+)
+
+_NEVER_COMMANDS = frozenset({
+    "tee", "dd", "rm", "mv", "cp", "ln", "chmod", "chown", "chgrp", "mkdir", "rmdir", "touch", "truncate",
+    "shred", "install", "xargs", "eval", "exec", "source", ".", "sudo", "su", "doas", "reboot", "shutdown",
+    "poweroff", "halt", "kill", "pkill", "killall", "crontab", "mount", "umount", "mkfs", "fdisk", "parted",
+    "wipefs", "sed", "awk", "perl", "python", "python3", "env", "nohup", "timeout", "watch", "nice", "curl",
+    "wget", "scp", "ssh", "rsync", "apt", "apt-get", "dpkg", "opkg", "yum", "dnf", "pip", "npm", "patch",
+    "vi", "vim", "nano", "ed", "less", "more", "trap", "alias", "export", "unset", "read", "cd", "pushd",
+})
+# Subcommands / words that change state, per command (anywhere in the arguments before a nested `--`).
+_NEVER_WORDS = {
+    "docker": {"rm", "rmi", "kill", "stop", "start", "restart", "run", "exec", "create", "cp", "commit", "prune",
+               "update", "rename", "pause", "unpause", "up", "down", "build", "pull", "push", "load", "import",
+               "tag", "login", "logout", "attach", "-f", "--follow"},
+    "uci": {"set", "commit", "add", "add_list", "del_list", "delete", "rename", "revert", "reorder", "import",
+            "batch"},
+    "qm": {"set", "start", "stop", "shutdown", "reboot", "destroy", "create", "migrate", "snapshot", "rollback",
+           "delsnapshot", "resize", "move-disk", "move_disk", "unlink", "reset", "suspend", "resume", "clone",
+           "template", "importdisk", "disk", "unlock", "sendkey", "monitor", "terminal", "vncproxy", "file-write",
+           "set-user-password", "fsfreeze-freeze", "fsfreeze-thaw", "fstrim", "shutdown"},
+    "pct": {"set", "start", "stop", "shutdown", "reboot", "destroy", "create", "migrate", "snapshot", "rollback",
+            "delsnapshot", "resize", "move-volume", "unlock", "restore", "clone", "template", "push", "pull",
+            "enter", "console", "mount", "unmount", "fsck", "fstrim"},
+    "systemctl": {"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask", "kill",
+                  "daemon-reload", "set-property", "edit", "isolate", "poweroff", "reboot", "halt", "reset-failed",
+                  "try-restart", "reload-or-restart", "link", "preset", "revert", "set-default", "set-environment",
+                  "import-environment", "suspend", "hibernate", "default", "rescue", "emergency"},
+    "ip": {"add", "del", "delete", "change", "replace", "set", "flush", "append", "prepend", "restore", "exec"},
+    "pihole": {"-g", "-up", "-r", "enable", "disable", "restartdns", "-a", "-b", "-w", "-wild", "--regex",
+               "--white-regex", "--wild", "-l", "logging", "arpflush", "reloaddns", "updateGravity", "updatePihole",
+               "uninstall", "checkout", "-d", "flush"},
+    "zpool": {"create", "destroy", "add", "remove", "attach", "detach", "replace", "scrub", "trim", "import",
+              "export", "upgrade", "clear", "offline", "online", "set", "labelclear", "split", "reguid", "resilver"},
+    "zfs": {"create", "destroy", "snapshot", "rollback", "clone", "promote", "rename", "set", "inherit", "mount",
+            "unmount", "share", "unshare", "send", "receive", "recv", "upgrade", "allow", "unallow", "hold",
+            "release", "load-key", "unload-key", "change-key"},
+    "hostnamectl": {"set-hostname", "hostname", "set-icon-name", "icon-name", "set-chassis", "chassis",
+                    "set-deployment", "deployment", "set-location", "location"},
+}
+# Options that write or act, per command (long options by prefix, short ones as letters in a cluster).
+_NEVER_LONG = {
+    "journalctl": ("--vacuum", "--rotate", "--flush", "--sync", "--relinquish-var", "--smart-relinquish-var",
+                   "--setup-keys", "--update-catalog", "--follow", "--output-fields-file"),
+    "ss": ("--kill",),
+    "date": ("--set",),
+    "ping": ("--flood",),
+    "sort": ("--output",),
+    "tail": ("--follow",),
+}
+_NEVER_SHORT = {"journalctl": "f", "ss": "K", "date": "s", "ping": "f", "sort": "o", "tail": "fF", "hostname": "bF"}
+
+
+def _never(argv: list[str]) -> str:
+    """Why argv is never read-only, or ""."""
+    name = argv[0]
+    if name in _NEVER_COMMANDS:
+        return f"{name} is never read-only"
+    head = argv
+    if name in {"qm", "pct"} and "--" in argv:
+        head = argv[: argv.index("--")]
+    words = _NEVER_WORDS.get(name, set())
+    bad = next((w for w in head[1:] if w in words), "")
+    if bad:
+        return f"{name} {bad} changes state"
+    for arg in head[1:]:
+        if arg.startswith("--") and arg.startswith(_NEVER_LONG.get(name, ("\0",))):
+            return f"{name} {arg} is not read-only"
+        letters = _NEVER_SHORT.get(name, "")
+        if letters and arg.startswith("-") and not arg.startswith("--") and any(c in arg[1:] for c in letters):
+            return f"{name} {arg} is not read-only"
+    if name == "hostname" and any(not a.startswith("-") for a in argv[1:]):
+        return "hostname with an argument sets the hostname"
+    return ""
+
+
+@lru_cache(maxsize=64)
+def compile_rules(rules: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+    out = []
+    for rule in rules:
+        tokens = tuple(rule.split())
+        if not tokens or tokens[0].startswith("<") or tokens[0] == "...":
+            continue
+        ok = True
+        for i, token in enumerate(tokens):
+            if token in {"...", "<cmd>"} and i != len(tokens) - 1:
+                ok = False
+            if token.startswith("<") and token not in {"<id>", "<arg>", "<cmd>"}:
+                ok = False
+        if ok:
+            out.append(tokens)
+        else:
+            logger.warning("ignoring read-only rule %r", rule)
+    return tuple(out)
+
+
+class _Reject(Exception):
+    pass
+
+
+@dataclass
+class _Word:
+    text: str
+    glob: bool = False
+
+
+def lex(text: str) -> list[list[_Word]]:
+    """Strict shell lexer for the allowlist: simple commands joined by | ; && || and newlines.
+
+    Raises _Reject on anything else: redirections, $ and backticks (outside single quotes), subshells,
+    braces, background &, !, heredocs, control characters."""
+    segments: list[list[_Word]] = []
+    cur: list[_Word] = []
+    word: list[str] | None = None
+    glob = False
+    pending_op = ""  # an operator that needs a command after it (|, &&, ||)
+    i, n = 0, len(text)
+
+    def end_word() -> None:
+        nonlocal word, glob
+        if word is not None:
+            cur.append(_Word("".join(word), glob))
+        word, glob = None, False
+
+    def end_segment(op: str) -> None:
+        nonlocal cur, pending_op
+        end_word()
+        if cur:
+            segments.append(cur)
+            cur = []
+            pending_op = op if op in {"|", "&&", "||"} else ""
+        elif op in {"|", "&&", "||", ";"} or pending_op:
+            raise _Reject(f"empty command around {op or pending_op!r}")
+
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            end_word()
+            i += 1
+        elif c == "\n":
+            if cur or word is not None:
+                end_segment("")
+            elif pending_op:
+                pass  # `a |` newline `b` continues the pipeline
+            i += 1
+        elif c == "#" and word is None:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "\\":
+            if i + 1 >= n:
+                raise _Reject("trailing backslash")
+            if text[i + 1] == "\n":
+                i += 2
+                continue
+            word = word if word is not None else []
+            word.append(text[i + 1])
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise _Reject("unterminated quote")
+            word = word if word is not None else []
+            word.extend(text[i + 1 : j])
+            i = j + 1
+        elif c == '"':
+            word = word if word is not None else []
+            i += 1
+            while True:
+                if i >= n:
+                    raise _Reject("unterminated quote")
+                ch = text[i]
+                if ch == '"':
+                    i += 1
+                    break
+                if ch in "$`":
+                    raise _Reject("substitution or variable in double quotes")
+                if ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
+                    if text[i + 1] != "\n":
+                        word.append(text[i + 1])
+                    i += 2
+                    continue
+                word.append(ch)
+                i += 1
+        elif c in "$`":
+            raise _Reject("command substitution or variable")
+        elif c == "|":
+            if text[i + 1 : i + 2] == "&":
+                raise _Reject("|& redirection")
+            op = "||" if text[i + 1 : i + 2] == "|" else "|"
+            end_segment(op)
+            i += len(op)
+        elif c == "&":
+            if text[i + 1 : i + 2] != "&":
+                raise _Reject("background & or redirection")
+            end_segment("&&")
+            i += 2
+        elif c == ";":
+            if text[i + 1 : i + 2] == ";":
+                raise _Reject(";;")
+            end_segment(";")
+            i += 1
+        elif c in "<>":
+            raise _Reject("redirection")
+        elif c in "(){}":
+            raise _Reject("subshell, group or brace expansion")
+        elif c == "!":
+            raise _Reject("! (negation or history)")
+        elif ord(c) < 32 or c == "\x7f":
+            raise _Reject("control character")
+        else:
+            if c in "*?[":
+                glob = True
+            word = word if word is not None else []
+            word.append(c)
+            i += 1
+    end_word()
+    if cur:
+        segments.append(cur)
+    elif pending_op:
+        raise _Reject(f"command missing after {pending_op!r}")
+    return segments
+
+
+def _match(rule: tuple[str, ...], argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int) -> bool:
+    for i, token in enumerate(rule):
+        if token == "...":
+            return True
+        if token == "<cmd>":
+            rest = argv[i:]
+            return bool(rest) and not _argv_reason(rest, rules, depth + 1)
+        if i >= len(argv):
+            return False
+        arg = argv[i]
+        if token == "<id>":
+            if not arg.isdigit():
+                return False
+        elif token == "<arg>":
+            if arg.startswith("-"):
+                return False
+        elif token != arg:
+            return False
+    return len(argv) == len(rule)
+
+
+def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int) -> str:
+    """Why argv is not read-only by rules, or "" when it is."""
+    if depth > 4:
+        return "nested too deep"
+    name = argv[0]
+    if not name or "/" in name or "=" in name:
+        return f"{name!r}: only plain command names (no paths, no variable assignments)"
+    if name in SHELLS:
+        # `sh -c 'script'` is read-only when the script is.
+        if len(argv) == 3 and argv[1].startswith("-") and not argv[1].startswith("--") and argv[1].endswith("c") \
+                and set(argv[1][1:]) <= set("ceuxl"):
+            return script_reason(argv[2], rules, depth + 1)
+        return f"{name} without -c 'command'"
+    if name == "set":
+        if all(re.fullmatch(r"[-+][euxo]+|pipefail|errexit|nounset|xtrace", a) for a in argv[1:]):
+            return ""
+        return "set with values"
+    why = _never(argv)
+    if why:
+        return why
+    if any(_match(rule, argv, rules, depth) for rule in rules):
+        return ""
+    return f"not on the read-only list: {' '.join(argv)[:120]}"
+
+
+def script_reason(text: str, rules: tuple[tuple[str, ...], ...], depth: int = 0) -> str:
+    """Why the shell text is not read-only by rules, or "" when every command in it is."""
+    try:
+        segments = lex(text)
+    except _Reject as exc:
+        return str(exc)
+    if not segments:
+        return "empty"
+    for seg in segments:
+        for word in seg:
+            if word.glob and (word.text.startswith("-") or not word.text.startswith(("/", "./", "~/"))):
+                return f"glob {word.text!r} must be an absolute or ./ path"
+        why = _argv_reason([w.text for w in seg], rules, depth)
+        if why:
+            return why
+    return ""
+
+
+def readonly_reason(command: str, stdin: bytes | None, complete: bool, rules: Iterable[str]) -> str:
+    """Why this ssh call needs a human, or "" when it is read-only by the allowlist."""
+    compiled = compile_rules(tuple(rules))
+    if not compiled:
+        return "no read-only rules for this host"
+    if not complete:
+        return "stdin was not read in full"
+    if stdin is not None:
+        try:
+            script = stdin.decode("utf-8")
+        except UnicodeDecodeError:
+            return "binary stdin"
+        if not command.strip():
+            return script_reason(script, compiled)
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return "command does not parse"
+        if argv and argv[0] in SHELLS and all(re.fullmatch(r"-[sexu]+|--", a) for a in argv[1:]):
+            return script_reason(script, compiled)
+        if stdin_reader(command) == "script":
+            return "only shell scripts from stdin are checked (not python, perl, ...)"
+        # Plain data on stdin for a read-only command (grep pattern < data) is fine.
+    elif not command.strip():
+        return "interactive session"
+    return script_reason(command, compiled)

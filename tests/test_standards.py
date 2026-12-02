@@ -178,12 +178,12 @@ async def test_agent_job_carries_an_mcp_task_view(settings, engine):
 
 async def test_input_required_says_what_it_waits_for(settings, engine):
     manager = _manager(replace(settings, ssh_approval_hosts=("prod",)), engine)
-    engine.hook = lambda spec: manager.remote_call(spec.workspace, "ssh", "prod", "prod.example", "root", "uptime")
+    engine.hook = lambda spec: manager.remote_call(spec.workspace, "ssh", "prod", "prod.example", "root", "apt upgrade")
     job = manager.submit(JobRequest(task="check prod"))
     await _until(lambda: job.status == st.INPUT_REQUIRED)
     row = manager.describe(job)
     assert row["status"] == "input_required" and row["legacy_status"] == "needs_approval"
-    assert "approve ssh on root@prod: uptime" in row["status_message"]
+    assert "approve ssh on root@prod: apt upgrade" in row["status_message"]
     assert manager.overview(status="needs_approval") == [job]
     manager.decide(job.id, True)
     await manager.wait(job, 5)

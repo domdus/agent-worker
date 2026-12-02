@@ -25,7 +25,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from agent_worker import cursor_auth, i18n
+from agent_worker import cursor_auth, i18n, ssh_review
 from agent_worker.images import parse_image
 from agent_worker.jobs import Job, JobError, JobManager, JobRequest
 from agent_worker.mcp_config import DEPTH_HEADER, parse_depth
@@ -68,10 +68,10 @@ def decision_word(text: str) -> bool | None:
 def approval_prompt(job: Job, lang: str = i18n.DEFAULT) -> str:
     item = job.pending_approval or {}
     target = f"{item.get('user')}@{item.get('host')}" if item.get("user") else str(item.get("host") or "?")
-    command = str(item.get("command") or "").strip() or i18n.t(lang, "approval.no_command")
+    detail = ssh_review.describe(item, lang, job.id, fence_alone=True)
     return (
         "\n\n" + i18n.t(lang, "chat.approval_needed", tool=item.get("tool", "ssh"), target=target)
-        + f"\n\n```\n{command}\n```\n\n" + i18n.t(lang, "chat.approval_reply")
+        + f"\n\n{detail}\n\n" + i18n.t(lang, "chat.approval_reply")
     )
 
 

@@ -4,6 +4,12 @@ Before the real program runs, the guard tells the worker which host and command 
 The worker records it in the job and, for hosts in SSH_APPROVAL_HOSTS, holds the call until a human
 approves or denies it. rsync and git call `ssh` from PATH, so they pass through here as well.
 
+When the remote command runs code from stdin (`bash -s`, a heredoc to the login shell, `python3 -`,
+`base64 -d | sh`, ...) or writes stdin to a file (`cat > f`), the guard reads stdin first (up to
+64 KiB), sends it along so the human sees the real script, and after approval hands ssh exactly those
+bytes. The approval is bound to a sha256 digest of the call and its stdin; the guard only runs when the
+worker answers with that same digest.
+
 This is a guardrail for an agent that follows its instructions, not a sandbox: a process that calls
 /usr/bin/ssh directly is not seen. Hard limits belong on the server (key, user, authorized_keys).
 
@@ -12,12 +18,19 @@ Standard library only, run with `python3 -I`.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import select
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+
+# -I leaves the script's own directory off sys.path: add the package root explicitly (not the cwd).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from agent_worker.ssh_review import STDIN_LIMIT, digest, stdin_reader  # noqa: E402
 
 # ssh options that take a value (from ssh(1)).
 _SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
@@ -25,6 +38,10 @@ _SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
 _SCP_VALUE_OPTS = set("cDFiJloPSX")
 _PASS_THROUGH = {"-V", "-G", "-Q", "-h", "--help"}
 DONE_ENV = "AGENT_WORKER_GUARD_DONE"
+# Longest command sent for review; a longer one is refused (it could not be shown in full).
+COMMAND_LIMIT = 16000
+# How long stdin may stay silent before the guard stops waiting for its end.
+STDIN_IDLE_SECONDS = 30.0
 
 
 def real_program(name: str, own_dir: str) -> str:
@@ -123,6 +140,67 @@ def resolve(real_ssh: str, opts: list[str], destination: str) -> tuple[str, str,
     return alias, hostname, user
 
 
+def capture_stdin(limit: int = STDIN_LIMIT, idle: float = STDIN_IDLE_SECONDS) -> tuple[bytes, bool] | None:
+    """(bytes read, complete) from stdin, or None when stdin is a terminal or closed.
+
+    complete is False when stdin had more than limit bytes or went silent for idle seconds; what was read
+    is returned anyway, so a call that needs no approval can still pass it on."""
+    try:
+        if os.isatty(0):
+            return None
+        os.fstat(0)
+    except OSError:
+        return None
+    data = bytearray()
+    while len(data) <= limit:
+        try:
+            ready, _, _ = select.select([0], [], [], idle)
+        except (OSError, ValueError):
+            ready = [0]
+        if not ready:
+            return bytes(data), False
+        try:
+            chunk = os.read(0, 65536)
+        except OSError:
+            return bytes(data), True
+        if not chunk:
+            return bytes(data), True
+        data.extend(chunk)
+    return bytes(data), False
+
+
+def feed_stdin(data: bytes, rest: bool) -> None:
+    """Make fd 0 deliver exactly data (then, with rest, whatever the original stdin still has)."""
+    if not rest:
+        try:
+            fd = os.memfd_create("agent-worker-stdin")
+        except (AttributeError, OSError):
+            handle = tempfile.TemporaryFile()
+            fd = os.dup(handle.fileno())
+            handle.close()
+        os.write(fd, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.dup2(fd, 0)
+        os.close(fd)
+        return
+    read_end, write_end = os.pipe()
+    if os.fork() == 0:  # pragma: no cover - child process
+        os.close(read_end)
+        try:
+            os.write(write_end, data)
+            while True:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    break
+                os.write(write_end, chunk)
+        except OSError:
+            pass
+        os._exit(0)
+    os.close(write_end)
+    os.dup2(read_end, 0)
+    os.close(read_end)
+
+
 def ask_worker(payload: dict) -> tuple[bool, str]:
     url = os.environ.get("AGENT_WORKER_URL", "").rstrip("/") + "/internal/remote"
     try:
@@ -140,19 +218,30 @@ def ask_worker(payload: dict) -> tuple[bool, str]:
             body = json.loads(resp.read().decode() or "{}")
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return False, f"could not reach the agent worker to record this call ({exc}); refusing to run it"
-    return bool(body.get("allow")), str(body.get("reason") or "")
+    allow = bool(body.get("allow"))
+    if allow and body.get("digest") != payload.get("digest"):
+        # The worker approved something else than what would run here: never run it.
+        return False, "the approval does not match this exact command and stdin (digest mismatch); refusing to run it"
+    return allow, str(body.get("reason") or "")
 
 
-def _payload(tool: str, alias: str, hostname: str, user: str, command: str) -> dict:
-    return {
+def _payload(tool: str, alias: str, hostname: str, user: str, command: str,
+             stdin: bytes | None = None, complete: bool = True) -> dict:
+    shown = stdin[:STDIN_LIMIT] if stdin is not None else None
+    payload = {
         "workspace": os.environ.get("AGENT_WORKER_WORKSPACE", ""),
         "cwd": os.getcwd(),
         "tool": tool,
         "alias": alias,
         "hostname": hostname,
         "user": user,
-        "command": command[:2000],
+        "command": command,
+        "digest": digest(tool, alias, hostname, user, command, shown),
     }
+    if shown is not None:
+        payload["stdin_b64"] = base64.b64encode(shown).decode()
+        payload["stdin_complete"] = complete
+    return payload
 
 
 def main(argv: list[str]) -> int:
@@ -163,23 +252,40 @@ def main(argv: list[str]) -> int:
     if not guarded:
         os.execv(real, [real, *args])
     real_ssh = real if tool == "ssh" else real_program("ssh", own_dir)
+    captured: tuple[bytes, bool] | None = None
     if tool == "ssh":
         parsed = parse_ssh(args)
         if parsed is None:
             os.execv(real, [real, *args])
         opts, destination, command = parsed
         alias, hostname, user = resolve(real_ssh, opts, destination)
-        calls = [(alias, hostname, user, " ".join(command))]
+        remote = " ".join(command)
+        if len(remote) > COMMAND_LIMIT:
+            sys.stderr.write(f"agent-worker: the remote command is longer than {COMMAND_LIMIT} characters and "
+                             "cannot be shown for review; send a plain-text script via stdin instead\n")
+            return 255
+        # -n / -N / -f: ssh does not read stdin; otherwise read it when the remote side runs or stores it.
+        no_stdin = any(o.startswith("-") and not o.startswith("--") and set(o[1:]) & set("nNf")
+                       and o[1] not in _SSH_VALUE_OPTS for o in opts)
+        if not no_stdin and stdin_reader(remote):
+            captured = capture_stdin()
+        calls = [(alias, hostname, user, remote)]
     else:
         calls = []
         for host in scp_hosts(args):
             alias, hostname, user = resolve(real_ssh, [], host)
             calls.append((alias, hostname, user, " ".join(args)))
     for alias, hostname, user, command in calls:
-        allow, reason = ask_worker(_payload(tool, alias, hostname, user, command))
+        stdin, complete = captured if captured is not None else (None, True)
+        allow, reason = ask_worker(_payload(tool, alias, hostname, user, command, stdin, complete))
         if not allow:
             sys.stderr.write(f"agent-worker: {reason or 'this call was refused'}\n")
             return 255
+    if captured is not None:
+        # Exactly the bytes that were shown and approved (and, only where nothing needed approval,
+        # the rest of a stdin that was too long or did not end).
+        data, complete = captured
+        feed_stdin(data, rest=not complete)
     if tool in {"scp", "sftp"}:
         # Their inner ssh call was covered above; point them at the guard so PATH stays honest.
         os.environ[DONE_ENV] = "1"

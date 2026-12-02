@@ -13,7 +13,7 @@ from mcp.shared.exceptions import NoBackChannelError
 from mcp.server.request_state import RequestStateSecurity
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
-from agent_worker import i18n
+from agent_worker import i18n, ssh_review
 from agent_worker import tasks as st
 from agent_worker.jobs import Job, JobError, JobManager, JobRequest, conversation_from_meta
 from agent_worker.mcp_config import DEPTH_HEADER, parse_depth
@@ -165,7 +165,8 @@ _SCHEMA = _schema()
 
 def _approval_message(job: Job, approval: dict[str, Any], lang: str = i18n.DEFAULT) -> str:
     target = f"{approval['user']}@{approval['host']}" if approval.get("user") else approval["host"]
-    detail = approval.get("command") or i18n.t(lang, "approval.no_command")
+    # The command, the script from stdin, nested and decoded commands: what really runs.
+    detail = ssh_review.describe(approval, lang, job.id)
     real = approval.get("hostname")
     return i18n.t(
         lang,
@@ -435,9 +436,9 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         reporter = reporter or _Reporter(ctx)
         await reporter.send(job, _step_text(job, reporter.lang))
 
-    def _apply(job: Job, decided: tuple[bool, str]) -> bool:
+    def _apply(job: Job, decided: tuple[bool, str], digest: str = "") -> bool:
         try:
-            manager.decide(job.id, *decided)
+            manager.decide(job.id, *decided, digest=digest)
         except JobError:
             return False
         return True
@@ -488,7 +489,8 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
             logger.info("elicitation failed for job %s", job.id, exc_info=True)
             return False
         decided = _answer_from(answer)
-        if decided is None or not _apply(job, decided):
+        # Bound to the call the user saw: a different call waiting by now is not approved with this answer.
+        if decided is None or not _apply(job, decided, str(approval.get("digest") or "")):
             return False
         await asyncio.sleep(0)
         return True
