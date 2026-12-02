@@ -35,7 +35,7 @@ CURSOR_MODEL=composer-2.5
 ```yaml
 services:
   agent-worker:
-    image: ghcr.io/domdus/agent-worker:latest   # or pin a version, e.g. :0.7.2
+    image: ghcr.io/domdus/agent-worker:latest   # or pin a version, e.g. :0.7.3
     container_name: agent-worker
     env_file: .env
     ports:
@@ -608,6 +608,9 @@ The agent uses plain `ssh`, `scp`, `sftp`, `rsync` and git over SSH. You set up 
 | `SSH_CONFIG` | A normal ssh config: `Host` aliases, `HostName`, `User`, `Port`, `IdentityFile` |
 | `SSH_KNOWN_HOSTS` | Your servers' host keys. With it, unknown or changed keys are refused (`StrictHostKeyChecking yes`). Without it, the first key seen is kept and a later change is refused (`accept-new`) |
 | `SSH_APPROVAL_HOSTS` | Patterns such as `prod-*,db01,10.0.1.*`, matched against the alias and its `HostName`. On these hosts the job pauses before the first command |
+| `SSH_READONLY_ENABLED` | `true` (default): read-only commands on approval hosts run without asking (see [Read-only commands](#read-only-commands-without-approval)). `false`: every command on an approval host asks |
+| `SSH_READONLY_COMMANDS` | The global read-only list (rules separated by `;` or newlines). Unset: the built-in list. `@default` inside it stands for the built-in list, `@none` for nothing |
+| `SSH_READONLY_HOSTS` | Per-host lists: a JSON object (inline or a path to a JSON file) `{"host pattern": [rules]}`; the first matching pattern wins over the global list |
 
 ```yaml
 # docker-compose.yml
@@ -651,6 +654,55 @@ Where the question shows up:
 - **Open WebUI and other `/v1` chats:** the reply ends with the command and the question. Reply **approve** or **deny** in the same chat, and the same job continues.
 - **Job API:** check with `GET /jobs/<id>` and answer with `POST /jobs/<id>/approve`.
 
+### What the approval shows
+
+Agents like to send a whole script over stdin (`ssh host bash -s <<'EOF' … EOF`), so the command alone would read `bash -s`. Since 0.7.3 the guard reads stdin first when the remote command runs code from it (`bash -s`, `sh`, `bash`, `zsh -s`, `python3 -`, `perl -`, a heredoc to the login shell, `base64 -d | sh`, also behind `sudo`, `env`, `pct exec … --`, `docker exec`) or writes it to a file (`cat > f`, `tee f`). The approval then shows:
+
+- the command, and every nested `sh -c '…'` readable on its own, also inside `qm guest exec <id> -- sh -c '…'` and `pct exec`;
+- the full script from stdin with line count, size and sha256. Long scripts are cut in the question (60 lines / 4000 characters) with a note; the full text is in `GET /jobs/<id>` (`approval.script`) and in the job's `approval` event;
+- what `base64` (also gzip inside), `xxd -r` hex and `printf '\x..'` escapes decode to, marked "decoded from …". This is for display only: what runs is the original, byte for byte;
+- a warning when something is decoded at runtime that the worker cannot see (`curl … | base64 -d | sh`, `base64 -d < file`): deny unless you know what it does.
+
+The same text goes to the MCP elicitation, the `/v1` chat reply, `GET /jobs/<id>` (`approval.review`, English) and the events. stdin is limited to 64 KiB: on an approval host a larger stdin (or one that does not end within 30 s) is refused with a clear message and nothing runs; on other hosts it streams through unchanged. Binary stdin is shown as size and hash only.
+
+**What you approve is what runs.** The guard sends a sha256 digest of the tool, host, user, command and stdin; the worker recomputes it, stores it with the approval (`approval.digest`) and answers with it, and the guard hands ssh exactly the captured bytes only when the answer carries the same digest. `POST /jobs/<id>/approve` takes an optional `"digest"`; if another call is waiting by then, the answer is refused with 409. MCP elicitation answers are bound to the call they showed.
+
+The agents are told (built-in instructions, all engines) to keep SSH commands human-readable: plain `ssh host "cmd"` calls or one plain-text heredoc script, never base64/hex-encoded commands, small approvals with one purpose each.
+
+### Read-only commands without approval
+
+Commands that only read run on approval hosts without asking. They still appear in the job, as a `tool` event "auto-approved read-only: ssh root@proxmox: qm list" (`auto_approved: "read-only"`). Everything else asks as before. Turn it off with `SSH_READONLY_ENABLED=false`.
+
+The built-in list is deliberately small: `qm list|config <id>|status <id>|pending <id>`, `qm guest exec <id> -- <cmd>` (the inner command must be on the list too; `sh -c '…'` is checked as a script), `pct list|config|status`, `pct exec <id> -- <cmd>`, `pveversion`, `pvesm status`, `zpool status|list`, `zfs list`, `docker ps|inspect|logs|images|info|version`, `docker stats --no-stream`, `docker compose ps|logs`, `cat`, `ls`, `head`, `tail`, `grep`, `wc`, `stat`, `echo`, `cut`, `tr`, `md5sum`/`sha256sum`, `df`, `du`, `free`, `uptime`, `uname`, `id`, `whoami`, `hostname` (no argument), `date` (no `-s`), `ps`, `lsblk`, `lscpu`, `lsusb`, `lspci`, `sensors`, `ip a|addr|route|link|neigh [show]`, `ss`, `netstat`, `systemctl status|is-active|is-enabled|is-failed|list-units|list-timers|show|cat`, `journalctl`, `pihole -q|status|-v`, `uci show|get`, `nslookup`, `dig`, `host`, `ping -c <n>`. Read-only does not mean harmless to show: `cat /etc/shadow` is read-only. Narrow the list per host if that matters.
+
+The check is strict. The command (and, for `bash -s` and heredocs, every line of the script) is tokenized like a shell would, and the call needs approval as soon as anything is not plainly a listed command:
+
+- no redirections (`>`, `<`, `>>`, heredocs, `|&`), no `$`, `$(…)` or backticks outside single quotes, no subshells, `{…}` groups or brace expansion, no `&` in the background, no `!`, no `VAR=value cmd`, no paths as command names (`/sbin/reboot`), no loops or functions;
+- `|`, `;`, `&&`, `||` and new lines only join commands that are each on the list; comments, blank lines and `set -e`/`set -euo pipefail` are fine;
+- globs only in absolute or `./` paths (`ls /var/log/*.log`), never where they could expand to an option;
+- options and subcommands that write or never end are refused even when a rule would match: `sed`, `tee`, `dd`, `rm`, `xargs`, `eval`, `sudo`, `awk`, … as commands; `docker rm|exec|run|…`, `uci set|commit|delete|…`, `qm|pct set|start|stop|…`, `systemctl restart|enable|…`, `ip … add|del|flush`, `zfs|zpool` changes, `journalctl --vacuum*|--rotate|-f`, `ss -K`, `date -s`, `ping -f`, `tail -f`, `docker logs -f`, `hostname <name>`;
+- python, perl and other interpreters reading stdin always ask.
+
+Rules: words separated by spaces. A plain word must match exactly; `<id>` matches one number, `<arg>` one argument that is not an option, `...` (last) any further arguments, `<cmd>` (last) a nested command that must itself be on the list. Without `...` the command must match the rule completely.
+
+```bash
+# .env: the built-in list plus two rules for every approval host
+SSH_READONLY_COMMANDS=@default; zfs get ...; pvesh get ...
+# per host (inline JSON or a path to a mounted JSON file); [] = nothing is auto-approved there
+SSH_READONLY_HOSTS={"router": ["uci show ...", "uci get ...", "logread ...", "@default"], "nas*": []}
+SSH_READONLY_HOSTS=/run/secrets/ssh/readonly.json
+```
+
+```json
+{
+  "proxmox": ["@default", "pvesh get ..."],
+  "router":  ["uci show ...", "uci get ...", "ip a", "logread ..."],
+  "backup-*": []
+}
+```
+
+`@default` in a host's list means the global list (`SSH_READONLY_COMMANDS`, or the built-in one). Patterns are matched like `SSH_APPROVAL_HOSTS` (alias or `HostName`, `*` wildcards), first match wins.
+
 The guard sees what the agent runs with the normal commands. It is a guardrail for an agent that follows its instructions, not a sandbox: a process that calls `/usr/bin/ssh` directly bypasses it. Hard limits belong on the server, for example a separate user, or `command=` and `from=` in `authorized_keys`.
 
 ## Security
@@ -665,7 +717,7 @@ The guard sees what the agent runs with the normal commands. It is a guardrail f
 
 ## Configuration
 
-See [.env.example](.env.example). The most important settings: `CURSOR_API_KEY`, `WORKER_TOKEN`, `CURSOR_MODEL`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OPENAI_API_KEY`, `CODEX_MODEL`, `CODEX_AUTH_JSON`, `CODEX_SANDBOX`, `CODEX_CONFIG`, `DEFAULT_ENGINE`, `FALLBACK_ENGINES`, `FALLBACK_PROMOTE` (turn), `FALLBACK_BACKOFF` (5m,15m,60m), `FALLBACK_LOCK_SECONDS` (120), `TOOL_PROFILE`, `MAX_CONCURRENT_JOBS` (2), `JOB_MAX_RUNTIME_SECONDS` (3600), `JOB_IDLE_TIMEOUT_SECONDS` (900), `APPROVAL_TIMEOUT_SECONDS` (1800), `MCP_WAIT_SECONDS` (20), `MCP_MAX_WAIT_SECONDS` (25), `MCP_WAIT_WITH_PROGRESS` (true), `MCP_PROGRESS_INTERVAL_SECONDS` (10), `MCP_PROTOCOL_MODERN` (auto), `MCP_CANCEL_ON_CANCELLED` (true), `MCP_CANCEL_ON_DISCONNECT` (true), `JOB_STATUS_NAMES` (mcp), `TASK_POLL_INTERVAL_MS` (5000), `WORKSPACE_DIR`, `GIT_REPO`, `SSH_KEY`, `SSH_KEYS_DIR`, `SSH_CONFIG`, `SSH_KNOWN_HOSTS`, `SSH_APPROVAL_HOSTS`, `APPROVAL_TOOL`, `WORKER_INSTRUCTIONS`, `REWRITE_LOOPBACK_HOST`.
+See [.env.example](.env.example). The most important settings: `CURSOR_API_KEY`, `WORKER_TOKEN`, `CURSOR_MODEL`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OPENAI_API_KEY`, `CODEX_MODEL`, `CODEX_AUTH_JSON`, `CODEX_SANDBOX`, `CODEX_CONFIG`, `DEFAULT_ENGINE`, `FALLBACK_ENGINES`, `FALLBACK_PROMOTE` (turn), `FALLBACK_BACKOFF` (5m,15m,60m), `FALLBACK_LOCK_SECONDS` (120), `TOOL_PROFILE`, `MAX_CONCURRENT_JOBS` (2), `JOB_MAX_RUNTIME_SECONDS` (3600), `JOB_IDLE_TIMEOUT_SECONDS` (900), `APPROVAL_TIMEOUT_SECONDS` (1800), `MCP_WAIT_SECONDS` (20), `MCP_MAX_WAIT_SECONDS` (25), `MCP_WAIT_WITH_PROGRESS` (true), `MCP_PROGRESS_INTERVAL_SECONDS` (10), `MCP_PROTOCOL_MODERN` (auto), `MCP_CANCEL_ON_CANCELLED` (true), `MCP_CANCEL_ON_DISCONNECT` (true), `JOB_STATUS_NAMES` (mcp), `TASK_POLL_INTERVAL_MS` (5000), `WORKSPACE_DIR`, `GIT_REPO`, `SSH_KEY`, `SSH_KEYS_DIR`, `SSH_CONFIG`, `SSH_KNOWN_HOSTS`, `SSH_APPROVAL_HOSTS`, `SSH_READONLY_ENABLED` (true), `SSH_READONLY_COMMANDS`, `SSH_READONLY_HOSTS`, `APPROVAL_TOOL`, `WORKER_INSTRUCTIONS`, `REWRITE_LOOPBACK_HOST`.
 
 ## Development
 

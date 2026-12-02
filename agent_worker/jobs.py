@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 from agent_worker import fallback as fb
 from agent_worker import i18n
 from agent_worker import proctree
+from agent_worker import ssh_review
 from agent_worker import tasks as st
 from agent_worker.engine import JOB_ENV, Engine, EngineError, Outcome, RunSpec, git_changes, git_head
 from agent_worker.mcp_config import McpConfigError, load_mcp_servers, servers_from_request, with_depth
@@ -1142,6 +1143,8 @@ class JobManager:
                 "host": approval.get("host"),
                 "user": approval.get("user") or None,
                 "command": _short(approval.get("command") or "", 200) or None,
+                "stdin": approval.get("stdin") or None,
+                "digest": approval.get("digest") or None,
                 "requested_at": approval.get("requested_at"),
             } if approval else None,
             "waiting_for": (job.waiting_for or None) if job.status == st.QUEUED else None,
@@ -1218,25 +1221,56 @@ class JobManager:
         return None
 
     async def remote_call(
-        self, workspace: str, tool: str, alias: str, hostname: str, user: str, command: str
+        self, workspace: str, tool: str, alias: str, hostname: str, user: str, command: str,
+        stdin: bytes | None = None, complete: bool = True, digest: str = "",
     ) -> tuple[bool, str]:
-        """Record an ssh/scp/sftp call in its job; hold it for a human on approval hosts."""
+        """Record an ssh/scp/sftp call in its job; hold it for a human on approval hosts.
+
+        stdin: what the guard read from stdin for the remote side (a script for `bash -s` and the like),
+        shown in full to the human. digest: ssh_review.digest() of the call, stored with the approval."""
+        raw = (alias, hostname)
         alias = (alias or hostname or "?").strip()
         hostname = (hostname or alias).strip()
         target = f"{user}@{alias}" if user else alias
-        label = f"{tool} {target}" + (f": {command}" if command and tool == "ssh" else "")
+        review = ssh_review.review(command, stdin, complete) if tool == "ssh" else None
+        seen = review.as_dict() if review is not None else {}
+        info = seen.get("stdin")
+        shown = ssh_review.short_label(command, info) if tool == "ssh" else command
+        label = f"{tool} {target}" + (f": {shown}" if shown and tool == "ssh" else "")
         label = label if len(label) <= 300 else label[:300] + "…"
+        digest = digest or ssh_review.digest(tool, raw[0], raw[1], user, command, stdin)
         needs = self.settings.needs_approval(alias, hostname)
+        readonly = ""
+        if needs and tool == "ssh":
+            rules = self.settings.readonly_rules(alias, hostname)
+            if rules and not ssh_review.readonly_reason(command, stdin, complete, rules):
+                readonly = "read-only"
+                needs = False
         job = self.active_job(workspace)
         if job is None:
-            logger.warning("remote call outside a job workspace=%r %s", workspace, label)
+            logger.warning("remote call outside a job workspace=%r %s%s", workspace, label,
+                           " (auto-approved read-only)" if readonly else "")
             if needs:
                 return False, f"{alias} needs approval, and no running job was found to ask in."
             return True, ""
-        await self._emit(job, {"type": "tool", "name": tool, "phase": "start", "text": label,
-                               "host": alias, "hostname": hostname, "command": command})
+        event: dict[str, Any] = {"type": "tool", "name": tool, "phase": "start", "text": label,
+                                 "host": alias, "hostname": hostname, "command": command}
+        if info:
+            event["stdin"] = info
+            if seen.get("script") is not None:
+                event["script"] = _clip(seen["script"], ssh_review.SHOW_CHARS)
+        if readonly:
+            message = i18n.msg("step.auto_readonly", label=label)
+            event.update(text=i18n.english(message), i18n=message, auto_approved=readonly)
+        await self._emit(job, event)
         if not needs:
             return True, ""
+        if review is not None and not complete:
+            return False, (
+                f"stdin for {alias} is larger than {ssh_review.STDIN_LIMIT // 1024} KiB or did not end, so it "
+                "cannot be shown to the user for approval; nothing was run. Send a smaller plain-text script, "
+                "split the work, or copy files with scp."
+            )
         async with job.approval_lock:
             if alias.lower() in job.approved_hosts:
                 return True, ""
@@ -1249,8 +1283,12 @@ class JobManager:
                 "hostname": hostname,
                 "user": user,
                 "command": command,
+                **seen,
+                "digest": digest,
                 "requested_at": _now(),
             }
+            # The whole question in English, for HTTP readers (GET /jobs/{id}, events).
+            approval["review"] = ssh_review.describe(approval, job_id=job.id)
             loop = asyncio.get_running_loop()
             job.approval_future = loop.create_future()
             job.pending_approval = approval
@@ -1289,13 +1327,17 @@ class JobManager:
                 + " Do not retry or work around this; report it in your answer."
             )
 
-    def decide(self, job_id: str, allow: bool, note: str = "") -> Job:
+    def decide(self, job_id: str, allow: bool, note: str = "", digest: str = "") -> Job:
+        """A human's answer. digest (optional): the approval it answers; a different pending call is refused."""
         job = self.jobs.get(job_id)
         if job is None:
             raise JobError("Job not found.", status=404)
         future = job.approval_future
         if job.status != st.INPUT_REQUIRED or future is None or future.done():
             raise JobError("This job is not waiting for an approval.", status=409)
+        pending = job.pending_approval or {}
+        if digest and pending.get("digest") and digest.strip().lower() != pending["digest"]:
+            raise JobError("The pending approval is for a different command or stdin (digest mismatch).", status=409)
         future.set_result((bool(allow), (note or "").strip()[:300]))
         # Switch now, not when the waiting call wakes up, so a caller that reads the job next sees it moving.
         job.pending_approval = None

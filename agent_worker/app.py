@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
 import json
 import logging
@@ -16,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from agent_worker import i18n
 from agent_worker import openai_compat
+from agent_worker import ssh_review
 from agent_worker.auth import KEY_UPDATES, LOGIN_STARTS, RateLimit
 from agent_worker.engine import CursorEngine, Engine
 from agent_worker.images import parse_images
@@ -58,12 +61,19 @@ class RemoteCall(BaseModel):
     alias: str = Field(default="", max_length=255)
     hostname: str = Field(default="", max_length=255)
     user: str = Field(default="", max_length=255)
-    command: str = Field(default="", max_length=4000)
+    command: str = Field(default="", max_length=20_000)
+    # What the guard read from stdin for the remote side (base64), whether it read all of it, and the
+    # digest (ssh_review.digest) the guard will check the answer against.
+    stdin_b64: str | None = Field(default=None, max_length=4 * (ssh_review.STDIN_LIMIT // 3 + 2))
+    stdin_complete: bool = True
+    digest: str = Field(default="", max_length=64)
 
 
 class Decision(BaseModel):
     approve: bool
     note: str = Field(default="", max_length=300)
+    # Optional: the approval's digest (from GET /jobs/{id} "approval.digest"); refused if another call waits.
+    digest: str = Field(default="", max_length=64)
     wait: int = Field(default=0, ge=0, le=600)
 
 
@@ -591,7 +601,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     async def approve_job(job_id: str, body: Decision) -> dict[str, Any]:
         """A human's answer to a job in input_required (needs_approval before 0.5.0)."""
         try:
-            job = manager.decide(job_id, body.approve, body.note)
+            job = manager.decide(job_id, body.approve, body.note, body.digest)
         except JobError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         await asyncio.sleep(0)
@@ -601,10 +611,21 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
 
     @app.post("/internal/remote")
     async def remote_call(body: RemoteCall) -> dict[str, Any]:
+        stdin: bytes | None = None
+        if body.stdin_b64 is not None:
+            try:
+                stdin = base64.b64decode(body.stdin_b64, validate=True)
+            except (binascii.Error, ValueError):
+                return {"allow": False, "reason": "stdin was not valid base64; refusing to run it"}
+        digest = ssh_review.digest(body.tool, body.alias, body.hostname, body.user, body.command, stdin)
+        if body.digest and body.digest != digest:
+            return {"allow": False, "reason": "the call does not match its digest; refusing to run it"}
         allow, reason = await manager.remote_call(
-            body.workspace, body.tool, body.alias, body.hostname, body.user, body.command
+            body.workspace, body.tool, body.alias, body.hostname, body.user, body.command,
+            stdin=stdin, complete=body.stdin_complete, digest=digest,
         )
-        return {"allow": allow, "reason": reason}
+        # The guard runs the call only when this digest equals its own: what was shown is what runs.
+        return {"allow": allow, "reason": reason, "digest": digest if allow else ""}
 
     @app.post("/jobs/{job_id}/cancel")
     async def cancel_job(job_id: str) -> dict[str, Any]:

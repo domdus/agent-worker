@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.3 (2026-12-02)
+
+SSH approvals show what really runs, and read-only commands no longer need one.
+
+### Added
+
+- **The script in the approval.** When the remote command runs code from stdin (`bash -s`, `sh`, `bash`, `zsh -s`, `python3 -`, `perl -`, a heredoc to the login shell, `base64 -d | sh`, also behind `sudo`/`env`/`pct exec`/`docker exec`) or writes stdin to a file (`cat > f`, `tee f`), the guard reads stdin before contacting the host (up to 64 KiB) and the approval shows the full script with line count, size and sha256. The MCP elicitation, the `/v1` chat reply, `GET /jobs/{id}` (`approval.script`, `approval.stdin`, `approval.review`) and the job's `approval` event carry it; long scripts are cut in the question (60 lines / 4000 characters) with a pointer to the full text.
+- Nested commands are shown readable on their own: `sh -c '…'`, also inside `qm guest exec <id> -- sh -c '…'`, `pct exec` and `docker exec`.
+- base64 (also gzip inside), `xxd -r` hex and `printf '\x..'` escapes are decoded for display ("decoded from base64"), nested ones too; content that is decoded at runtime from somewhere the worker cannot see gets a warning in the approval.
+- **Digest binding:** the guard sends a sha256 digest of tool, host, user, command and stdin; the worker checks it, stores it with the approval (`approval.digest`) and returns it, and the guard runs only on a matching answer, feeding ssh exactly the captured bytes. `POST /jobs/{id}/approve` accepts an optional `digest` (409 if another call waits); MCP elicitation answers are bound to the call they showed.
+- **Read-only allowlist** (`SSH_READONLY_ENABLED`, default `true`; `SSH_READONLY_COMMANDS`; per host `SSH_READONLY_HOSTS`, inline JSON or a JSON file): read-only commands on approval hosts run without asking and are logged as "auto-approved read-only: …". Conservative built-in list (`qm list/config/status`, `qm guest exec <id> -- <listed cmd>`, `pct list/config`, `docker ps/inspect/logs`, `cat`, `ls`, `head`, `tail`, `grep`, `df`, `free`, `uptime`, `ip a`, `ss`, `systemctl status`, `journalctl`, `pihole -q`, `uci show/get`, `nslookup`, `dig`, `ping -c`, …). Strict matching: shell-like tokenizing, no redirections, substitutions, variables, subshells, braces, background jobs or assignments; `|`, `;`, `&&`, `||` only between listed commands; `bash -s` scripts only when every line is listed; writing options and subcommands (`sed -i`, `tee`, `docker rm`, `uci set/commit`, `systemctl restart`, `journalctl --vacuum`, `ss -K`, …) are never allowed.
+- Built-in instructions for all engines: keep SSH commands human-readable (plain `ssh host "cmd"` or one plain-text heredoc), never base64/hex-encode commands, keep approvals small and clear.
+
+### Changed
+
+- On an approval host, stdin over 64 KiB (or that does not end within 30 s) for a script-reading command is refused with a clear message; nothing runs. Other hosts stream it through unchanged.
+- The remote command may be up to 16 000 characters (was cut at 2000 in the record); longer ones are refused, as they could not be shown in full.
+- With the allowlist on (the default), read-only commands on approval hosts no longer pause the job. Set `SSH_READONLY_ENABLED=false` for the old behaviour.
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.3` (or `:latest`): `docker compose pull && docker compose up -d --no-build` with the existing `.env`. Recreating the container stops running jobs; do it when none are open.
+
 ## 0.7.2 (2026-11-22)
 
 MCP tool annotations, `isError`, a real `outputSchema`, and a 2026-07-28 HTTP path that survives proxies.

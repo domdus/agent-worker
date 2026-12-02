@@ -33,7 +33,11 @@ BASE_INSTRUCTIONS = (
     "assumptions, finish the task, and ask only if going on would be destructive. End with a short "
     "summary of what you did, which files you changed, and anything left open. "
     "For remote servers use plain ssh, scp, sftp or rsync. On some hosts a call waits until the user "
-    "approves it; if a call is refused, do not retry it or work around it, say so in your answer."
+    "approves it; if a call is refused, do not retry it or work around it, say so in your answer. "
+    "A human reads every such command before approving it, so keep SSH commands human-readable: prefer "
+    "plain `ssh host \"cmd\"` calls, or one plain-text heredoc script (`ssh host bash -s <<'EOF' ... EOF`); "
+    "never base64- or hex-encode commands or scripts and do not hide them in nested quoting; keep each "
+    "approval small and clear (one purpose per call, read-only checks separate from changes)."
 )
 
 Emit = Callable[[dict], Awaitable[None]]
