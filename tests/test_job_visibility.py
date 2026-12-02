@@ -96,6 +96,33 @@ async def test_overview_shows_open_jobs_blockers_and_no_full_prompt(settings, en
     await manager.wait(queued, 5)
 
 
+async def test_jobs_with_equal_created_at_keep_submission_order(settings, engine, monkeypatch):
+    """Two jobs in the same millisecond: overview, list and the store sort by submission order (0.7.5)."""
+    frozen = jobs_module.datetime(2026, 12, 2, 12, 0, tzinfo=jobs_module.timezone.utc)
+
+    class FrozenClock(jobs_module.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(jobs_module, "datetime", FrozenClock)
+    engine.gate = asyncio.Event()
+    manager = _manager(settings, engine)
+    ids = [manager.submit(JobRequest(task=f"t{n}")).id for n in range(5)]
+    await asyncio.sleep(0.05)
+    newest_first = list(reversed(ids))
+    for _ in range(3):
+        assert [j.id for j in manager.overview()] == newest_first
+        assert [j.id for j in manager.list()] == newest_first
+        assert [j.id for j in manager.overview(status="queued")] == newest_first[:-1]
+    engine.gate.set()
+    for job_id in ids:
+        await manager.wait(manager.get(job_id), 5)
+    assert [data["id"] for data, _ in manager.store.load(10)] == newest_first
+    restored = _manager(settings, engine)
+    assert [j.id for j in restored.list()] == newest_first
+
+
 # ---- cancel ------------------------------------------------------------------------------------
 
 

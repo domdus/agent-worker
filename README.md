@@ -35,7 +35,7 @@ CURSOR_MODEL=composer-2.5
 ```yaml
 services:
   agent-worker:
-    image: ghcr.io/domdus/agent-worker:latest   # or pin a version, e.g. :0.7.4
+    image: ghcr.io/domdus/agent-worker:latest   # or pin a version, e.g. :0.7.5
     container_name: agent-worker
     env_file: .env
     ports:
