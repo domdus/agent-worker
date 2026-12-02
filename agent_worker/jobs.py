@@ -10,6 +10,7 @@ its workspace never holds a slot that a job in another workspace could use.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import sqlite3
@@ -189,6 +190,8 @@ class Job:
     engine: str = "cursor"
     status: str = st.QUEUED
     created_at: str = field(default_factory=_now)
+    # Submission order within this worker: breaks ties between jobs created in the same millisecond.
+    seq: int = field(default=0, repr=False)
     # Last status change (the MCP Task lastUpdatedAt).
     updated_at: str = ""
     started_at: str = ""
@@ -238,6 +241,11 @@ class Job:
     @property
     def done(self) -> bool:
         return self.status in TERMINAL
+
+    @property
+    def order(self) -> tuple[str, int]:
+        """Sort key: creation time, then submission order (deterministic for equal timestamps)."""
+        return (self.created_at, self.seq)
 
     def set_status(self, status: str) -> None:
         self.status = status
@@ -381,7 +389,7 @@ class Store:
 
     def load(self, limit: int) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
         with self._lock:
-            rows = self._db.execute("SELECT id, data FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = self._db.execute("SELECT id, data FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
             out = []
             for job_id, data in rows:
                 events = [
@@ -395,7 +403,7 @@ class Store:
         with self._lock:
             old = [
                 row[0]
-                for row in self._db.execute("SELECT id FROM jobs ORDER BY created_at DESC LIMIT -1 OFFSET ?", (keep,))
+                for row in self._db.execute("SELECT id FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?", (keep,))
             ]
             for job_id in old:
                 self._db.execute("DELETE FROM events WHERE job_id = ?", (job_id,))
@@ -429,6 +437,8 @@ class JobManager:
         self.engine = engine
         self.store = store
         self.jobs: dict[str, Job] = {}
+        # Monotonic submission counter (Job.seq): restored jobs first, oldest lowest.
+        self._seq = itertools.count(1)
         self._slots = asyncio.Semaphore(settings.max_concurrent_jobs)
         # ("workspace", name) or ("session", name, session) -> lock, and which job holds it.
         self._locks: dict[tuple, asyncio.Lock] = {}
@@ -459,6 +469,7 @@ class JobManager:
                 # Jobs saved before 0.5.0 carry the old names (succeeded, running, ...).
                 status=st.normalize(data.get("status")) or st.FAILED,
                 created_at=data.get("created_at") or _now(),
+                seq=next(self._seq),
                 updated_at=data.get("updated_at") or "",
                 conversation_id=data.get("conversation_id") or "",
                 background=bool(data.get("background")),
@@ -558,6 +569,7 @@ class JobManager:
             origin=req.origin,
             engine=spec.engine,
             spec=spec,
+            seq=next(self._seq),
             conversation_id=clean_conversation_id(req.conversation_id, self._secrets()),
             background=bool(req.background),
             legacy_names=self._legacy_names,
@@ -583,7 +595,7 @@ class JobManager:
         keep = self.settings.keep_jobs
         if len(self.jobs) <= keep:
             return
-        finished = sorted((j for j in self.jobs.values() if j.done), key=lambda j: j.created_at)
+        finished = sorted((j for j in self.jobs.values() if j.done), key=lambda j: j.order)
         for job in finished[: len(self.jobs) - keep]:
             self.jobs.pop(job.id, None)
         self.store.prune(keep)
@@ -760,8 +772,8 @@ class JobManager:
             return None
         rows = [other for other in self.jobs.values()
                 if other is not job and other.workspace == job.workspace and other.session == job.session
-                and other.created_at <= job.created_at and other.done and other.started_at]
-        return max(rows, key=lambda other: other.created_at, default=None)
+                and other.order < job.order and other.done and other.started_at]
+        return max(rows, key=lambda other: other.order, default=None)
 
     def _history(self, job: Job) -> str:
         """Earlier turns of the session, for an engine that has never seen it."""
@@ -769,8 +781,8 @@ class JobManager:
             return ""
         rows = sorted((other for other in self.jobs.values()
                        if other is not job and other.workspace == job.workspace and other.session == job.session
-                       and other.created_at <= job.created_at and other.status == st.COMPLETED),
-                      key=lambda other: other.created_at)[-_HISTORY_TURNS:]
+                       and other.order < job.order and other.status == st.COMPLETED),
+                      key=lambda other: other.order)[-_HISTORY_TURNS:]
         turns = []
         for other in rows:
             turns.append(f"User: {_clip(other.task, _HISTORY_CHARS)}\nAssistant: {_clip(other.result, _HISTORY_CHARS)}")
@@ -1046,7 +1058,7 @@ class JobManager:
         return self.jobs.get(job_id)
 
     def list(self, limit: int = 50, workspace: str = "", status: str = "", conversation_id: str = "") -> list[Job]:
-        rows = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
+        rows = sorted(self.jobs.values(), key=lambda j: j.order, reverse=True)
         if workspace:
             rows = [j for j in rows if j.workspace == workspace]
         if status:
@@ -1088,7 +1100,7 @@ class JobManager:
         """Cancel every job in the workspace that has not ended (queued ones first, so none starts in between)."""
         name = (workspace or "").strip().lower() or self.settings.default_workspace
         pending = [j for j in self.jobs.values() if j.workspace == name and not j.done]
-        pending.sort(key=lambda j: (bool(j.started_at), j.created_at))
+        pending.sort(key=lambda j: (bool(j.started_at), j.order))
         for job in pending:
             self.cancel(job.id, reason)
         return pending
@@ -1099,7 +1111,7 @@ class JobManager:
         if not wanted:
             return []
         pending = [j for j in self.jobs.values() if j.conversation_id == wanted and not j.done]
-        pending.sort(key=lambda j: (bool(j.started_at), j.created_at))
+        pending.sort(key=lambda j: (bool(j.started_at), j.order))
         for job in pending:
             self.cancel(job.id, reason)
         return pending
@@ -1157,7 +1169,7 @@ class JobManager:
     def overview(self, workspace: str = "", status: str = "", finished: int = 20, conversation_id: str = "") -> list[Job]:
         """Jobs that have not ended plus the last `finished` ones; or only the given statuses (comma-separated,
         current or pre-0.5.0 names). conversation_id narrows to one client conversation."""
-        rows = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
+        rows = sorted(self.jobs.values(), key=lambda j: j.order, reverse=True)
         if workspace:
             name = workspace.strip().lower()
             rows = [j for j in rows if j.workspace == name]
@@ -1215,7 +1227,7 @@ class JobManager:
 
     def active_job(self, workspace: str) -> Job | None:
         """The job whose agent has a shell in this workspace. File jobs hold the workspace lock, so at most one."""
-        for job in sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True):
+        for job in sorted(self.jobs.values(), key=lambda j: j.order, reverse=True):
             if job.workspace == workspace and job.status in {st.WORKING, st.INPUT_REQUIRED} and touches_files(job.profile):
                 return job
         return None
@@ -1347,7 +1359,7 @@ class JobManager:
         return job
 
     def pending_for(self, workspace: str, session: str, origin: str) -> Job | None:
-        for job in sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True):
+        for job in sorted(self.jobs.values(), key=lambda j: j.order, reverse=True):
             if job.status == st.INPUT_REQUIRED and job.workspace == workspace and job.origin == origin:
                 if not session or job.session == session:
                     return job

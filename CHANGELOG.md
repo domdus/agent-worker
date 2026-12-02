@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.5 (2026-12-02)
+
+Job lists have a stable order; the release that ships the 0.7.4 features as an image.
+
+### Fixed
+
+- **Deterministic job order.** Jobs created in the same millisecond sorted randomly (only `created_at` was compared). Every job now carries a submission sequence as tie-breaker (restored jobs keep their stored order via SQLite `rowid`): overview (`agent_jobs`, `GET /jobs/overview`), `GET /jobs`, cancelling a workspace or conversation, history and resume of a session, pending approvals, pruning and the job store. This made `test_overview_shows_open_jobs_blockers_and_no_full_prompt` flaky, so no image was built for 0.7.4.
+
+### Upgrade notes
+
+- 0.7.4 has no image; 0.7.5 contains all 0.7.4 changes (read-only diagnostics on the SSH allowlist). Image: `ghcr.io/domdus/agent-worker:0.7.5` (or `:latest`): `docker compose pull && docker compose up -d --no-build` with the existing `.env`. Recreating the container stops running jobs; do it when none are open.
+
 ## 0.7.4 (2026-12-02)
 
 The built-in SSH read-only allowlist covers common diagnostics; writing variants still ask.
