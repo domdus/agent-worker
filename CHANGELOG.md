@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.6 (2026-12-04)
+
+Security fix for SSH approval transparency: a script on stdin behind a wrapper was not shown.
+
+### Security
+
+- **Scripts on stdin behind wrappers were passed unseen.** An approval for `ssh root@proxmox: qm guest exec 101 --pass-stdin 1 -- bash` showed only the command (`stdin: null` in the job API): the guard did not recognise that the command runs code from stdin, so the script was neither captured, shown nor bound to the digest. The guard and the review now look through wrappers that hand stdin to a shell or interpreter: `qm guest exec <id> --pass-stdin 1|true|=1 -- bash|sh -s|python3 -|…`, `pct exec <id> -- sh`, `pct enter`, `lxc-attach`, `docker|podman|nerdctl exec -i|run -i`, `docker compose exec`, `kubectl|oc exec -i … --`, nested `ssh host2 [bash]`, `sudo -s|-i|bash`, `doas -s`, `su [-c …]`, `runuser`, `timeout`, `nice`, `ionice`, `stdbuf`, `setsid`, `busybox`, `env` options; and generally any command whose program further right is a shell or interpreter without `-c` or a script file (`chroot /mnt bash`, `nsenter … bash`). More shells (`fish`, `csh`, `tcsh`, `yash`, `posh`) and interpreters (`lua`, `tclsh`, `nodejs`) are known.
+- **No stdin reaches a host unseen.** stdin with a command not known to read it is now captured too, shown with the label "stdin (read by the command?)" (German "stdin (vom Befehl gelesen?)", all 15 languages) and bound to the digest. When nothing arrives within 2 s, the remote command gets an empty stdin instead of a stream that could deliver later. Only the protocol streams of rsync, git, scp and sftp (`rsync --server`, `git-upload-pack`/`-receive-pack`, `scp -t/-f`, `sftp-server`) and `ssh -W`/`-s` pass through unread (`ssh -W` without a command was wrongly captured as a login-shell script before).
+- **Read-only allowlist:** a stdin script behind a wrapper is auto-approved only when the wrapper itself is on the list (checked as `<wrapper> true`, `--pass-stdin` dropped) and every script line is; `sudo`, `su`, `docker exec`, nested `ssh`, interpreters and shells given by path always ask.
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.6` (or `:latest`): `docker compose pull && docker compose up -d --no-build` with the existing `.env`. Recreating the container stops running jobs; do it when none are open.
+- An ssh call whose stdin is an open pipe that stays silent now waits up to 2 s for a first byte, then gets an empty stdin; use `ssh -n` when no stdin is meant.
+
 ## 0.7.5 (2026-12-02)
 
 Job lists have a stable order; the release that ships the 0.7.4 features as an image.

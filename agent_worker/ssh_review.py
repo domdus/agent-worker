@@ -34,8 +34,8 @@ STDIN_LIMIT = 64 * 1024
 SHOW_LINES = 60
 SHOW_CHARS = 4000
 
-SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh"})
-_INTERP = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby|node|php)$")
+SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh", "yash", "posh"})
+_INTERP = re.compile(r"^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|tclsh[0-9.]*)$")
 
 
 # ---- the digest an approval is bound to ---------------------------------------------------------
@@ -221,7 +221,12 @@ def nested_commands(text: str, depth: int = 0) -> list[tuple[str, str]]:
 
 def stdin_reader(command: str) -> str:
     """"script" when the remote command runs code from stdin, "data" when it writes stdin to a file,
-    "" otherwise. An empty command with stdin is a script for the remote login shell."""
+    "" otherwise. An empty command with stdin is a script for the remote login shell.
+
+    Wrappers that hand their stdin to another program are looked through: sudo/doas (also `sudo -s`,
+    `sudo -i`), su/runuser, env, timeout, `qm guest exec <id> --pass-stdin 1 -- …`, `pct exec|enter`,
+    lxc-attach, docker/podman exec|run, kubectl exec, a nested `ssh host2 …`; and generally any command
+    whose program further right is a shell or interpreter without `-c` or a script file."""
     if not command.strip():
         return "script"
     words = _words(command)
@@ -230,36 +235,187 @@ def stdin_reader(command: str) -> str:
     return _reader(words, 0)
 
 
+# File-transfer protocols that talk over the ssh session's stdin/stdout (rsync, git, scp, sftp): their
+# stdin is the protocol stream of the local client, which waits for the remote side first.
+_PROTOCOL_PROGRAMS = frozenset({"git-upload-pack", "git-receive-pack", "git-upload-archive", "sftp-server",
+                                "internal-sftp"})
+
+
+def transfer_protocol(command: str) -> bool:
+    """True when the remote command is the server side of rsync, git, scp or sftp (and runs no stdin code)."""
+    words = _words(command)
+    if not words or stdin_reader(command):
+        return False
+    for pipe in _pipelines(words):
+        for seg in pipe:
+            argv = _strip_wrappers(seg)
+            if not argv:
+                continue
+            name = argv[0].rsplit("/", 1)[-1]
+            if name in _PROTOCOL_PROGRAMS:
+                return True
+            if name == "rsync" and "--server" in argv:
+                return True
+            if name == "scp" and any(re.fullmatch(r"-[a-zA-Z]*[tf][a-zA-Z]*", a) for a in argv[1:]):
+                return True
+    return False
+
+
 _SEP = {";", "&&", "||", "|", "&", "\n", "(", ")"}
+_TRUE = {"1", "true", "yes", "on"}
+# ssh options that take a value (ssh(1)); -n -N -f -W -s mean no stdin for a remote shell.
+_SSH_VALUE = set("BbcDEeFIiJLlmOoPpQRSWw")
+
+
+def _ssh_inner(args: list[str]) -> list[str]:
+    """What a nested `ssh [opts] host [cmd…]` runs with its stdin: a shell reading it, `sh -c cmd`, or []
+    (-n -N -f -W -s: no remote shell reads stdin)."""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        opt = args[i]
+        for j, c in enumerate(opt[1:], 1):
+            if c in "nNfWs":
+                return []
+            if c in _SSH_VALUE:
+                i += 1 if j < len(opt) - 1 else 2
+                break
+        else:
+            i += 1
+    if i < len(args) and args[i] == "--":
+        i += 1
+    if i >= len(args):
+        return []
+    rest = args[i + 1 :]
+    return ["sh", "-c", " ".join(rest)] if rest else ["sh"]
+
+
+def _su_inner(args: list[str]) -> list[str]:
+    """su/runuser: `-c cmd` runs cmd in a shell, without it the user's shell reads stdin."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in {"-c", "--command", "--session-command"} and i + 1 < len(args):
+            return ["sh", "-c", args[i + 1]]
+        if a.startswith(("--command=", "--session-command=")):
+            return ["sh", "-c", a.split("=", 1)[1]]
+        if a == "--":
+            return args[i + 1 :] or ["sh"]
+        if a in {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment", "-u",
+                 "--user"}:
+            i += 2
+            continue
+        i += 1
+    return ["sh"]
+
+
+def _after_options(rest: list[str], takes: set[str]) -> list[str]:
+    while rest and rest[0].startswith("-") and rest[0] != "--":
+        rest = rest[2:] if rest[0] in takes else rest[1:]
+    return rest[1:] if rest and rest[0] == "--" else rest
+
+
+def _qm_guest_exec(args: list[str]) -> list[str]:
+    """`qm guest exec <id> [--pass-stdin 1] [--synchronous 0] [--timeout n] [--] argv`: argv gets the
+    ssh session's stdin only with --pass-stdin 1/true."""
+    rest, passes = args[1:], False
+    while rest and rest[0].startswith("--") and rest[0] != "--":
+        opt, _, value = rest[0].partition("=")
+        if not value and len(rest) > 1 and not rest[1].startswith("-"):
+            value, rest = rest[1], rest[2:]
+        else:
+            rest = rest[1:]
+        if opt == "--pass-stdin":
+            passes = value.lower() in _TRUE if value else True
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    return rest if passes else []
 
 
 def _strip_wrappers(seg: list[str]) -> list[str]:
-    """sudo / doas / env / exec / nohup in front of the real command, and pct/docker exec targets."""
+    """Wrappers in front of the real command that hand it their stdin: sudo / doas / env / exec / nohup /
+    timeout / su, `qm guest exec … --pass-stdin 1 --`, `pct exec|enter`, lxc-attach, docker/podman exec|run,
+    kubectl exec, a nested ssh. A wrapper that starts a shell with no command (`sudo -s`, `su`, `ssh host`,
+    `pct enter 101`) becomes ["sh"]: a shell reading stdin."""
     seg = list(seg)
     changed = True
     while seg and changed:
         changed = False
         head = seg[0].rsplit("/", 1)[-1]
-        if head in {"sudo", "doas", "exec", "nohup", "command", "nice", "time"}:
+        if head in {"sudo", "doas"}:
+            shell, seg = False, seg[1:]
+            while seg and seg[0].startswith("-"):
+                opt = seg[0]
+                if opt == "--":
+                    seg = seg[1:]
+                    break
+                if not opt.startswith("--") and set(opt[1:]) & set("si"):
+                    shell = True  # -s / -i: a shell, which reads stdin when no command follows
+                takes = opt in {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-R", "-T", "--user",
+                                "--group", "--chdir", "--prompt", "--chroot"} or (
+                    not opt.startswith("--") and len(opt) > 2 and opt[-1] in "ugCpUrtDRT")  # -iu root
+                seg = seg[2:] if takes else seg[1:]
+            if not seg:
+                return ["sh"] if shell else []
+            changed = True
+        elif head in {"exec", "nohup", "command", "nice", "time", "setsid", "stdbuf", "ionice", "chrt", "taskset",
+                      "unbuffer", "busybox"}:
             seg = seg[1:]
             while seg and seg[0].startswith("-"):
-                takes = seg[0] in {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}
+                takes = seg[0] in {"-a", "-n", "-c", "-p", "-o", "-e", "-i", "--adjustment", "--class"}
                 seg = seg[2:] if takes else seg[1:]
+            if head in {"chrt", "taskset"} and seg:
+                seg = seg[1:]  # the priority / cpu mask
+            changed = True
+        elif head == "timeout":
+            seg = _after_options(seg[1:], {"-k", "--kill-after", "-s", "--signal"})
+            seg = seg[1:] if seg else seg
             changed = True
         elif head == "env":
             seg = seg[1:]
             while seg and (seg[0].startswith("-") or "=" in seg[0]):
-                seg = seg[1:]
+                seg = seg[2:] if seg[0] in {"-u", "-C", "-S", "--unset", "--chdir"} else seg[1:]
             changed = True
-        elif seg[:2] == ["pct", "exec"] and "--" in seg:
-            seg = seg[seg.index("--") + 1 :]
+        elif head in {"su", "runuser"}:
+            seg = _su_inner(seg[1:])
             changed = True
-        elif head == "docker" and len(seg) > 1 and seg[1] == "exec":
+        elif head == "ssh":
+            return _ssh_inner(seg[1:])
+        elif head == "qm" and seg[1:3] == ["guest", "exec"]:
+            seg = _qm_guest_exec(seg[3:])
+            changed = True
+        elif head == "pct" and len(seg) > 2 and seg[1] in {"exec", "enter"}:
+            if seg[1] == "enter":
+                return ["sh"]
+            rest = seg[3:]
+            seg = rest[rest.index("--") + 1 :] if "--" in rest else rest
+            if not seg:
+                return ["sh"]
+            changed = True
+        elif head in {"lxc-attach", "lxc", "incus"}:
+            if "--" in seg:
+                seg = seg[seg.index("--") + 1 :] or ["sh"]
+            elif head == "lxc-attach":
+                return ["sh"]
+            else:
+                return seg  # left to the general look for a shell further right
+            changed = True
+        elif head in {"docker", "podman", "nerdctl"} and len(seg) > 1 and seg[1] in {"exec", "run", "compose"}:
             rest = seg[2:]
+            if seg[1] == "compose":
+                if "exec" not in rest and "run" not in rest:
+                    return seg
+                rest = rest[rest.index("exec" if "exec" in rest else "run") + 1 :]
+            takes = {"-u", "--user", "-e", "--env", "-w", "--workdir", "--env-file", "--name", "-v", "--volume",
+                     "--network", "--entrypoint", "-p", "--publish", "--mount", "-h", "--hostname", "--platform",
+                     "--detach-keys", "-l", "--label"}
             while rest and rest[0].startswith("-"):
-                takes = rest[0] in {"-u", "--user", "-e", "--env", "-w", "--workdir", "--env-file"}
-                rest = rest[2:] if takes else rest[1:]
+                rest = rest[2:] if rest[0] in takes else rest[1:]
             seg = rest[1:]
+            changed = True
+        elif head in {"kubectl", "oc"} and "exec" in seg:
+            if "--" not in seg:
+                return seg
+            seg = seg[seg.index("--") + 1 :]
             changed = True
     return seg
 
@@ -282,11 +438,10 @@ def _name(seg: list[str]) -> str:
     return argv[0].rsplit("/", 1)[-1] if argv else ""
 
 
-def _seg_reader(seg: list[str], depth: int) -> str:
-    """What one simple command does with the stdin it gets: script, decoder, data or ""."""
-    argv = _strip_wrappers(seg)
-    if not argv:
-        return ""
+def _program_reader(argv: list[str], depth: int) -> str | None:
+    """For a shell or interpreter: "script" when it reads its program from stdin (recursing into -c),
+    else ""; None for any other program."""
+    """script when argv is a shell or interpreter that reads its program from stdin, recursing into -c."""
     name = argv[0].rsplit("/", 1)[-1]
     args = argv[1:]
     if name in SHELLS:
@@ -306,15 +461,35 @@ def _seg_reader(seg: list[str], depth: int) -> str:
                 operands.append(a)
         return "script" if not operands or any("s" in f[1:] for f in flags) else ""
     if _INTERP.match(name):
-        inline = {"python": "cm", "perl": "eE", "ruby": "e", "node": "ep", "php": "r"}[re.sub(r"[0-9.]", "", name)]
+        inline = {"python": "cm", "perl": "eE", "ruby": "e", "node": "ep", "nodejs": "ep", "php": "r", "lua": "e",
+                  "tclsh": ""}[re.sub(r"[0-9.]", "", name)]
         if any(set(a[1:]) & set(inline) for a in args if a.startswith("-") and not a.startswith("--")):
             return ""
         operands = [a for a in args if not a.startswith("-") or a == "-"]
         return "script" if not operands or operands[0] == "-" else ""
+    return None
+
+
+def _seg_reader(seg: list[str], depth: int) -> str:
+    """What one simple command does with the stdin it gets: script, decoder, data or ""."""
+    argv = _strip_wrappers(seg)
+    if not argv:
+        return ""
+    name = argv[0].rsplit("/", 1)[-1]
+    args = argv[1:]
+    found = _program_reader(argv, depth)
+    if found is not None:
+        return found
     if name in {"base64", "xxd", "openssl", "gunzip", "zcat", "uudecode", "gzip"}:
         return "decoder" if name == "openssl" or not [a for a in args if not a.startswith("-")] else ""
     if name in {"cat", "tee", "dd"} and (">" in seg or ">>" in seg or name in {"tee", "dd"}):
         return "data"
+    # Any other program that runs a shell or interpreter further right (chroot, nsenter, xargs, an exec
+    # wrapper not known here, ...) hands it stdin: when that one reads its program from stdin, so does this.
+    for i in range(1, len(argv)):
+        word = argv[i].rsplit("/", 1)[-1]
+        if (word in SHELLS or _INTERP.match(word)) and _program_reader(argv[i:], depth) == "script":
+            return "script"
     return ""
 
 
@@ -349,7 +524,7 @@ class Review:
         out: dict[str, Any] = {}
         if self.stdin is not None:
             out["stdin"] = {
-                "kind": self.kind or "data",
+                "kind": self.kind or "unknown",
                 "bytes": len(self.stdin),
                 "lines": self.lines,
                 "sha256": self.sha256,
@@ -369,7 +544,8 @@ class Review:
 def review(command: str, stdin: bytes | None = None, complete: bool = True) -> Review:
     rev = Review(command=command, stdin=stdin, complete=complete)
     if stdin is not None:
-        rev.kind = stdin_reader(command) or "data"
+        # "unknown": stdin came with a command that is not known to read it; shown all the same.
+        rev.kind = stdin_reader(command) or "unknown"
         rev.sha256 = hashlib.sha256(stdin).hexdigest()
         try:
             rev.script = stdin.decode("utf-8")
@@ -437,7 +613,8 @@ def describe(approval: dict[str, Any], lang: str = "en", job_id: str = "",
         if info.get("binary") or script is None:
             blocks.append(i18n.t(lang, "approval.binary", size=info.get("bytes", 0), sha=sha))
         else:
-            key = "approval.script" if info.get("kind") == "script" else "approval.data"
+            key = {"script": "approval.script", "data": "approval.data"}.get(str(info.get("kind")),
+                                                                              "approval.stdin_unknown")
             head = i18n.t(lang, key, lines=info.get("lines", 0), size=info.get("bytes", 0), sha=sha[:16])
             body, shown, cut = _clip_block(str(script), max_lines, max_chars)
             block = head + "\n" + _fence(body)
@@ -463,7 +640,7 @@ def short_label(command: str, info: dict[str, Any] | None) -> str:
     """One line for tool events: the command and, with stdin, what came with it."""
     text = command.strip()
     if info:
-        what = "script" if info.get("kind") == "script" else "stdin"
+        what = {"script": "script", "data": "stdin"}.get(str(info.get("kind")), "stdin (read by the command?)")
         extra = f"<< {what}: {info.get('lines', 0)} lines, {info.get('bytes', 0)} bytes, sha256 {str(info.get('sha256'))[:12]}"
         text = f"{text} {extra}" if text else extra
     return text
@@ -1081,6 +1258,30 @@ def script_reason(text: str, rules: tuple[tuple[str, ...], ...], depth: int = 0)
     return ""
 
 
+def _stdin_shell_prefix(argv: list[str]) -> list[str] | None:
+    """The words in front of a plain shell that reads its script from stdin (`… bash -s`), with qm's
+    --pass-stdin dropped; None when the command is not a single such call."""
+    if any(a in _SEP or (a and set(a) <= set(";&|()<>")) for a in argv):
+        return None
+    for i in range(len(argv) - 1, -1, -1):
+        if argv[i] in SHELLS:
+            if not all(re.fullmatch(r"-[sexu]+|--", a) for a in argv[i + 1 :]):
+                return None
+            prefix = argv[:i]
+            if prefix[:3] == ["qm", "guest", "exec"]:
+                out, j = [], 0
+                while j < len(prefix):
+                    if prefix[j] == "--pass-stdin":
+                        j += 2 if j + 1 < len(prefix) and prefix[j + 1].lower() in _TRUE else 1
+                        continue
+                    if not prefix[j].startswith("--pass-stdin="):
+                        out.append(prefix[j])
+                    j += 1
+                prefix = out
+            return prefix
+    return None
+
+
 def readonly_reason(command: str, stdin: bytes | None, complete: bool, rules: Iterable[str]) -> str:
     """Why this ssh call needs a human, or "" when it is read-only by the allowlist."""
     compiled = compile_rules(tuple(rules))
@@ -1099,10 +1300,18 @@ def readonly_reason(command: str, stdin: bytes | None, complete: bool, rules: It
             argv = shlex.split(command)
         except ValueError:
             return "command does not parse"
-        if argv and argv[0] in SHELLS and all(re.fullmatch(r"-[sexu]+|--", a) for a in argv[1:]):
-            return script_reason(script, compiled)
         if stdin_reader(command) == "script":
-            return "only shell scripts from stdin are checked (not python, perl, ...)"
+            # Only a plain shell reading the script (`bash -s`), alone or behind wrappers that are read-only
+            # themselves (`qm guest exec <id> --pass-stdin 1 -- bash`, `pct exec <id> -- sh`), and only when
+            # every line of the script is on the list.
+            prefix = _stdin_shell_prefix(argv)
+            if prefix is None:
+                return "only shell scripts from stdin are checked (not python, perl, ...)"
+            if prefix:
+                why = script_reason(shlex.join(prefix + ["true"]), compiled)
+                if why:
+                    return f"the wrapper around the stdin shell is not read-only: {why}"
+            return script_reason(script, compiled)
         # Plain data on stdin for a read-only command (grep pattern < data) is fine.
     elif not command.strip():
         return "interactive session"

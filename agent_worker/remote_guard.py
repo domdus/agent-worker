@@ -5,9 +5,12 @@ The worker records it in the job and, for hosts in SSH_APPROVAL_HOSTS, holds the
 approves or denies it. rsync and git call `ssh` from PATH, so they pass through here as well.
 
 When the remote command runs code from stdin (`bash -s`, a heredoc to the login shell, `python3 -`,
-`base64 -d | sh`, ...) or writes stdin to a file (`cat > f`), the guard reads stdin first (up to
-64 KiB), sends it along so the human sees the real script, and after approval hands ssh exactly those
-bytes. The approval is bound to a sha256 digest of the call and its stdin; the guard only runs when the
+`base64 -d | sh`, `qm guest exec <id> --pass-stdin 1 -- bash`, `pct exec <id> -- sh`, `ssh host2 bash`, ...)
+or writes stdin to a file (`cat > f`), the guard reads stdin first (up to 64 KiB), sends it along so the
+human sees the real script, and after approval hands ssh exactly those bytes. stdin that comes with any
+other command is read and shown as well (a command may read it in ways not recognised here); when
+nothing arrives within a moment, the remote side gets an empty stdin, so no stdin passes unseen. Only
+the protocol streams of rsync, git, scp and sftp (and `ssh -W`/`-s`) pass through as they are. The approval is bound to a sha256 digest of the call and its stdin; the guard only runs when the
 worker answers with that same digest.
 
 This is a guardrail for an agent that follows its instructions, not a sandbox: a process that calls
@@ -30,7 +33,7 @@ import urllib.request
 
 # -I leaves the script's own directory off sys.path: add the package root explicitly (not the cwd).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from agent_worker.ssh_review import STDIN_LIMIT, digest, stdin_reader  # noqa: E402
+from agent_worker.ssh_review import STDIN_LIMIT, digest, stdin_reader, transfer_protocol  # noqa: E402
 
 # ssh options that take a value (from ssh(1)).
 _SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
@@ -42,6 +45,8 @@ DONE_ENV = "AGENT_WORKER_GUARD_DONE"
 COMMAND_LIMIT = 16000
 # How long stdin may stay silent before the guard stops waiting for its end.
 STDIN_IDLE_SECONDS = 30.0
+# For a command not known to read stdin: how long to wait for a first byte before giving it an empty stdin.
+STDIN_FIRST_BYTE_SECONDS = 2.0
 
 
 def real_program(name: str, own_dir: str) -> str:
@@ -140,11 +145,13 @@ def resolve(real_ssh: str, opts: list[str], destination: str) -> tuple[str, str,
     return alias, hostname, user
 
 
-def capture_stdin(limit: int = STDIN_LIMIT, idle: float = STDIN_IDLE_SECONDS) -> tuple[bytes, bool] | None:
+def capture_stdin(limit: int = STDIN_LIMIT, idle: float = STDIN_IDLE_SECONDS,
+                  first: float | None = None) -> tuple[bytes, bool] | None:
     """(bytes read, complete) from stdin, or None when stdin is a terminal or closed.
 
-    complete is False when stdin had more than limit bytes or went silent for idle seconds; what was read
-    is returned anyway, so a call that needs no approval can still pass it on."""
+    complete is False when stdin had more than limit bytes or went silent for idle seconds (for the
+    first byte: first seconds, when given); what was read is returned anyway, so a call that needs no
+    approval can still pass it on."""
     try:
         if os.isatty(0):
             return None
@@ -154,7 +161,7 @@ def capture_stdin(limit: int = STDIN_LIMIT, idle: float = STDIN_IDLE_SECONDS) ->
     data = bytearray()
     while len(data) <= limit:
         try:
-            ready, _, _ = select.select([0], [], [], idle)
+            ready, _, _ = select.select([0], [], [], first if first is not None and not data else idle)
         except (OSError, ValueError):
             ready = [0]
         if not ready:
@@ -199,6 +206,24 @@ def feed_stdin(data: bytes, rest: bool) -> None:
     os.close(write_end)
     os.dup2(read_end, 0)
     os.close(read_end)
+
+
+def _ssh_flags(opts: list[str]) -> set[str]:
+    """The single-letter flags among ssh options (not the values of -p 22, -o X=y, ...)."""
+    letters: set[str] = set()
+    skip = False
+    for opt in opts:
+        if skip:
+            skip = False
+            continue
+        if not opt.startswith("-") or opt.startswith("--"):
+            continue
+        for pos, letter in enumerate(opt[1:]):
+            letters.add(letter)
+            if letter in _SSH_VALUE_OPTS:
+                skip = pos == len(opt) - 2
+                break
+    return letters
 
 
 def ask_worker(payload: dict) -> tuple[bool, str]:
@@ -253,6 +278,7 @@ def main(argv: list[str]) -> int:
         os.execv(real, [real, *args])
     real_ssh = real if tool == "ssh" else real_program("ssh", own_dir)
     captured: tuple[bytes, bool] | None = None
+    empty = False  # stdin with nothing in it for a command not known to read it: give it an empty one
     if tool == "ssh":
         parsed = parse_ssh(args)
         if parsed is None:
@@ -264,11 +290,19 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"agent-worker: the remote command is longer than {COMMAND_LIMIT} characters and "
                              "cannot be shown for review; send a plain-text script via stdin instead\n")
             return 255
-        # -n / -N / -f: ssh does not read stdin; otherwise read it when the remote side runs or stores it.
-        no_stdin = any(o.startswith("-") and not o.startswith("--") and set(o[1:]) & set("nNf")
-                       and o[1] not in _SSH_VALUE_OPTS for o in opts)
-        if not no_stdin and stdin_reader(remote):
-            captured = capture_stdin()
+        # -n / -N / -f: ssh does not read stdin. -W / -s and rsync, git, scp, sftp: stdin is a protocol
+        # stream that waits for the remote side, passed through. Otherwise stdin is read and shown: in full
+        # when the remote side runs or stores it, and also with any other command (it might read it in a
+        # way not recognised here); when nothing arrives there within a moment, it gets an empty stdin.
+        flags = _ssh_flags(opts)
+        if not flags & set("nNfWs"):
+            if stdin_reader(remote):
+                captured = capture_stdin()
+            elif not transfer_protocol(remote):
+                captured = capture_stdin(first=STDIN_FIRST_BYTE_SECONDS)
+                if captured is not None and not captured[0]:
+                    empty = True
+                    captured = None
         calls = [(alias, hostname, user, remote)]
     else:
         calls = []
@@ -286,6 +320,8 @@ def main(argv: list[str]) -> int:
         # the rest of a stdin that was too long or did not end).
         data, complete = captured
         feed_stdin(data, rest=not complete)
+    elif empty:
+        feed_stdin(b"", rest=False)
     if tool in {"scp", "sftp"}:
         # Their inner ssh call was covered above; point them at the guard so PATH stays honest.
         os.environ[DONE_ENV] = "1"

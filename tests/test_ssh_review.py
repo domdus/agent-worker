@@ -51,6 +51,66 @@ def test_stdin_reader(command, kind):
     assert ssh_review.stdin_reader(command) == kind
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        # 0.7.6: wrappers that hand stdin to a shell or interpreter
+        "qm guest exec 101 --pass-stdin 1 -- bash", "qm guest exec 101 --pass-stdin=1 -- bash",
+        "qm guest exec 101 --pass-stdin true -- sh -s", "qm guest exec 101 --pass-stdin=true -- python3 -",
+        "qm guest exec 101 --pass-stdin 1 --timeout 60 -- zsh", "qm guest exec 101 --timeout 5 --pass-stdin 1 -- sh",
+        "pct exec 101 -- bash", "pct exec 101 -- sh -s", "pct enter 101", "lxc-attach -n 101",
+        "docker exec -i web sh", "docker exec -i -u root web bash", "docker compose exec -T web sh",
+        "podman exec -i web sh", "docker run --rm -i alpine sh", "kubectl exec -i pod -- sh",
+        "kubectl -n prod exec -i pod -c app -- bash -s", "ssh host2 bash", "ssh host2", "ssh -p 2222 host2 'bash -s'",
+        "ssh host2 'sudo bash'", "sudo -s", "sudo -i", "sudo -iu root", "sudo bash", "sudo -u root -- sh",
+        "doas -s", "su", "su -", "su - root", "su -c 'bash -s'", "sudo su -", "runuser -l app -c 'sh -s'",
+        "chroot /mnt bash", "nsenter -t 1 -m -u -i -n -p bash", "timeout 60 bash", "timeout -k 5 60 sh -s",
+        "busybox sh", "ionice -c3 nice -n 10 bash -s", "env -i bash", "fish", "lua -", "ruby",
+    ],
+)
+def test_stdin_reader_looks_through_wrappers(command):
+    assert ssh_review.stdin_reader(command) == "script", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "qm guest exec 101 -- bash -c 'ls'", "qm guest exec 101 --pass-stdin 0 -- bash", "ssh -n host2 bash",
+        "ssh host2 uptime", "su -c ls", "sudo ls", "docker exec web ls", "kubectl exec pod -- ls",
+        "pct exec 101 -- uptime", "rsync --server -e.Lsf . /x",
+    ],
+)
+def test_stdin_reader_wrappers_without_a_stdin_reader(command):
+    assert ssh_review.stdin_reader(command) == "", command
+
+
+def test_transfer_protocols():
+    for command in ("rsync --server -vlogDtpre.iLsfxCIvu . /srv", "git-upload-pack '/r.git'",
+                    "git-receive-pack 'r.git'", "scp -t /tmp", "scp -r -f /x", "sudo rsync --server . /x",
+                    "/usr/lib/openssh/sftp-server"):
+        assert ssh_review.transfer_protocol(command), command
+    for command in ("uptime", "bash -s", "rsync -a a b", "qm guest exec 101 --pass-stdin 1 -- bash"):
+        assert not ssh_review.transfer_protocol(command), command
+
+
+def test_qm_guest_exec_pass_stdin_review_shows_the_script_in_german():
+    command = "qm guest exec 101 --pass-stdin 1 -- bash"
+    script = b"apt-get -y upgrade\nreboot\n"
+    seen = ssh_review.review(command, script).as_dict()
+    assert seen["stdin"]["kind"] == "script" and seen["script"] == script.decode()
+    text = ssh_review.describe({"command": command, **seen}, lang="de")
+    assert "Skript aus stdin (2 Zeilen" in text and "apt-get -y upgrade\nreboot" in text
+
+
+def test_stdin_with_an_unknown_command_is_shown_with_a_question_mark():
+    seen = ssh_review.review("frobnicate --now", b"rm -rf /\n").as_dict()
+    assert seen["stdin"]["kind"] == "unknown" and seen["script"] == "rm -rf /\n"
+    text = ssh_review.describe({"command": "frobnicate --now", **seen}, lang="de")
+    assert "stdin (vom Befehl gelesen?) (1 Zeilen" in text and "rm -rf /" in text
+    assert "read by the command?" in ssh_review.describe({"command": "frobnicate --now", **seen})
+    assert "stdin (read by the command?)" in ssh_review.short_label("frobnicate --now", seen["stdin"])
+
+
 # ---- decoding for display ------------------------------------------------------------------------
 
 
@@ -183,6 +243,20 @@ def test_stdin_scripts_are_auto_allowed_only_when_every_line_reads():
     assert ssh_review.readonly_reason("", None, True, RULES) == "interactive session"
 
 
+def test_wrapped_stdin_shells_are_auto_allowed_only_when_wrapper_and_every_line_read():
+    ok, bad = b"uptime\ndf -h\n", b"uptime\nreboot\n"
+    for command in ("qm guest exec 101 --pass-stdin 1 -- bash", "qm guest exec 101 --pass-stdin=1 -- sh -s",
+                    "pct exec 101 -- bash -s", "timeout 5 bash"):
+        assert ssh_review.readonly_reason(command, ok, True, RULES) == "", command
+        assert ssh_review.readonly_reason(command, bad, True, RULES) != "", command
+        assert ssh_review.readonly_reason(command, ok, False, RULES) != "", command
+    for command in ("qm guest exec 101 --pass-stdin 1 -- python3 -", "docker exec -i web sh", "sudo bash -s",
+                    "ssh host2 bash", "sudo -s", "su", "kubectl exec -i pod -- sh", "chroot /mnt bash",
+                    "qm set 101 --pass-stdin 1 -- bash", "qm guest exec 101 --pass-stdin 1 -- bash; reboot",
+                    "pct exec 101 -- /bin/bash", "timeout 5 sudo bash"):
+        assert ssh_review.readonly_reason(command, ok, True, RULES) != "", command
+
+
 def test_custom_rules_placeholders_and_never_list():
     rules = ("zfs list ...", "qm config <id>", "myctl show <arg>", "sed ...", "tee ...")
     assert ssh_review.readonly_reason("qm config 101", None, True, rules) == ""
@@ -231,6 +305,24 @@ async def _running(manager, engine, **request):
     await asyncio.sleep(0.05)
     assert job.status == "working"
     return job
+
+
+async def test_qm_guest_exec_pass_stdin_approval_carries_the_script(settings, engine):
+    # The field report: `ssh root@proxmox: qm guest exec 101 --pass-stdin 1 -- bash` showed stdin: null.
+    manager = _manager(settings, engine, ssh_approval_hosts=("proxmox",))
+    job = await _running(manager, engine)
+    command = "qm guest exec 101 --pass-stdin 1 -- bash"
+    script = b"uptime\nsystemctl restart nginx\n"
+    call = asyncio.create_task(manager.remote_call("default", "ssh", "proxmox", "", "root", command, script))
+    await asyncio.sleep(0.05)
+    assert job.status == "input_required"
+    row = manager.describe(job)["approval"]
+    assert row["stdin"] and row["stdin"]["kind"] == "script" and row["stdin"]["lines"] == 2
+    assert row["digest"] == ssh_review.digest("ssh", "proxmox", "", "root", command, script)
+    assert job.pending_approval["script"] == script.decode()
+    manager.decide(job.id, True, digest=row["digest"])
+    assert (await call)[0]
+    engine.gate.set()
 
 
 async def test_read_only_call_runs_without_approval_and_is_logged(settings, engine):
@@ -431,11 +523,57 @@ def test_guard_heredoc_to_the_login_shell_is_captured(guard_env):
     assert out.returncode == 0 and base64.b64decode(_Worker.calls[0]["stdin_b64"]) == b"uptime\n"
 
 
-def test_guard_leaves_other_stdin_alone(guard_env):
+def test_guard_shows_stdin_also_for_commands_not_known_to_read_it(guard_env):
+    # 0.7.6: never let stdin reach a host unseen; it is captured, shown and digest-bound as well.
     out = _guard(guard_env, "ssh", "prod", "uptime", stdin=b"data")
-    assert out.returncode == 0 and "stdin_b64" not in _Worker.calls[0]
+    assert out.returncode == 0 and base64.b64decode(_Worker.calls[0]["stdin_b64"]) == b"data"
+    assert _Worker.calls[0]["digest"] == ssh_review.digest("ssh", "prod", "prod", "", "uptime", b"data")
     assert hashlib.sha256(b"data").hexdigest() in out.stdout.decode()
     out = _guard(guard_env, "ssh", "-n", "prod", "bash", "-s", stdin=b"x")
+    assert "stdin_b64" not in _Worker.calls[-1]
+
+
+def test_guard_empty_stdin_for_an_unknown_command_sends_none(guard_env):
+    out = _guard(guard_env, "ssh", "prod", "uptime", stdin=b"")
+    assert out.returncode == 0 and "stdin_b64" not in _Worker.calls[-1]
+    assert hashlib.sha256(b"").hexdigest() in out.stdout.decode()
+
+
+def test_guard_silent_open_stdin_gets_an_empty_one_for_an_unknown_command(guard_env):
+    import time
+    proc = subprocess.Popen(["ssh", "prod", "uptime"], env=guard_env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    start = time.monotonic()
+    try:
+        out = proc.stdout.read()  # stdin stays open and silent: the guard must not wait for it
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=20)
+    assert time.monotonic() - start < 15
+    assert "stdin_b64" not in _Worker.calls[-1]
+    assert hashlib.sha256(b"").hexdigest() in out.decode()
+
+
+def test_guard_qm_guest_exec_pass_stdin_bash_sends_the_script(guard_env):
+    # The exact case from the field: the job API showed stdin: null for this call.
+    script = b"apt-get -y upgrade\nreboot\n"
+    out = _guard(guard_env, "ssh", "root@proxmox", "qm", "guest", "exec", "101", "--pass-stdin", "1", "--", "bash",
+                 stdin=script)
+    assert out.returncode == 0, out.stderr
+    call = _Worker.calls[-1]
+    command = "qm guest exec 101 --pass-stdin 1 -- bash"
+    assert call["command"] == command and base64.b64decode(call["stdin_b64"]) == script
+    assert call["digest"] == ssh_review.digest("ssh", call["alias"], call["hostname"], call["user"], command, script)
+    assert hashlib.sha256(script).hexdigest() in out.stdout.decode()
+
+
+def test_guard_passes_protocol_streams_through(guard_env):
+    out = _guard(guard_env, "ssh", "prod", "rsync", "--server", "-vlogDtpre.iLsfxCIvu", ".", "/srv", stdin=b"proto")
+    assert out.returncode == 0 and "stdin_b64" not in _Worker.calls[-1]
+    assert hashlib.sha256(b"proto").hexdigest() in out.stdout.decode()
+    out = _guard(guard_env, "ssh", "prod", "git-upload-pack", "'/r.git'", stdin=b"proto")
+    assert "stdin_b64" not in _Worker.calls[-1]
+    out = _guard(guard_env, "ssh", "-W", "db:5432", "bastion", stdin=b"proto")
     assert "stdin_b64" not in _Worker.calls[-1]
 
 
