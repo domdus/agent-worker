@@ -466,7 +466,8 @@ The MCP way to run a long tool call: the client sends a `progressToken` and simp
 
 - `agent_run` with `params._meta.progressToken` keeps the call open **until the job ends** (`completed`, `failed`, `cancelled`) and then returns the same payload as `agent_job` (`result`, `changes`, `usage`, `task`, …). `wait_seconds`, `MCP_WAIT_SECONDS` and `MCP_MAX_WAIT_SECONDS` do not apply; the job's watchdogs (`JOB_MAX_RUNTIME_SECONDS`, `JOB_IDLE_TIMEOUT_SECONDS`, `APPROVAL_TIMEOUT_SECONDS`) still end it.
 - `notifications/progress` goes out on the first step, whenever the status or the last step changes (for example `job <id>: Calling Bash…`, `job <id>: queued: waiting for another job in this workspace`) and at least every `MCP_PROGRESS_INTERVAL_SECONDS` (10) as keepalive. `message` always starts with `job <id>:`, so a client that gives up still knows the `job_id`. `progress` grows with every notification (roughly the job's event count); `total` is only set on the last one (`progress == total`, message `completed`/`failed`/`cancelled`), because an agent has no known number of steps.
-- **Approvals** (`input_required`): if the client declared the `elicitation` capability, the worker asks once per approval with `elicitation/create` (the command, the host, an `approve` boolean and an optional note) and goes on with the answer; while the question is open it keeps sending progress. If the approval is answered another way meanwhile (`POST /jobs/<id>/approve`, `agent_approve`), the question is withdrawn. Without elicitation, or when the user dismisses it, a progress message says what the job waits for (`input_required: waiting for a human to approve ssh on root@prod: reboot …`) and the call keeps waiting; the other approval paths work as before. On 2026-07-28 HTTP (no server-to-client requests) the worker returns an `InputRequiredResult` and the client retries the call with the answer, which again waits with progress.
+- **Approvals** (`input_required`): if the client declared the `elicitation` capability, the worker asks once per approval with `elicitation/create` (the command, the host, an `approve` boolean, the opt-in `grant` boolean "Allow for this job on this host" and an optional note) and goes on with the answer; while the question is open it keeps sending progress. If the approval is answered another way meanwhile (`POST /jobs/<id>/approve`, `agent_approve`), the question is withdrawn. Without elicitation, or when the user dismisses it, the call ends with the job's status (`input_required`, the `approval` with command, script, `review` and `digest`, and a hint); the job keeps waiting and the approval stays answerable with `POST /jobs/<id>/approve` or `agent_approve`, and `agent_job` asks again in a new call. (Before 0.7.7 such a call kept waiting.)
+- **2026-07-28 HTTP** (no server-to-client requests, e.g. Claude Code / Claude Agent SDK behind the AI Workspace runtime proxy): the worker returns an `InputRequiredResult` and the client retries the call with the answer, which again waits with progress. Clients cap these rounds per call (SDK default `maxRounds` 10) and abort the whole call past the cap, so since 0.7.7 the worker asks **each approval at most once per call** (keepalives are progress notifications, never new rounds; a dismissed question is not asked again in the same call) and uses at most `MCP_INPUT_ROUNDS_MAX` (8) rounds per call. When the budget is used up, the call ends cleanly with `status: "input_required"` and the approval (as above) instead of another round; continue with `agent_job` (a new call, a new budget) or answer via `agent_approve` / `POST /jobs/<id>/approve`. A job with many approvals therefore never makes the client abort.
 - Without a `progressToken` nothing changes: `agent_run` answers after `wait_seconds`/`MCP_WAIT_SECONDS` with the `job_id` and status, for clients that poll with `agent_job`.
 - `MCP_WAIT_WITH_PROGRESS=false` turns this off: every client gets the old behaviour (progress messages during the capped wait only).
 
@@ -474,6 +475,7 @@ The MCP way to run a long tool call: the client sends a `progressToken` and simp
 | --- | --- | --- |
 | `MCP_WAIT_WITH_PROGRESS` | `true` | `agent_run` with a `progressToken` waits until the job ends. |
 | `MCP_PROGRESS_INTERVAL_SECONDS` | `10` | Longest gap between two progress notifications (keepalive). |
+| `MCP_INPUT_ROUNDS_MAX` | `8` | 2026-07-28: most `InputRequiredResult` rounds (approval questions) per tool call; keep it below your clients' cap (SDK default 10). `0`: never ask by round, always return the job status. |
 
 ### MCP protocol versions (2026-07-28 and the initialize era)
 
@@ -645,14 +647,27 @@ Before the real program runs, `ssh`, `scp` and `sftp` pass through a guard. `rsy
 
 ### Approval for selected hosts
 
-When the agent first runs a command on a host in `SSH_APPROVAL_HOSTS`, the job switches to `input_required` (before 0.5.0: `needs_approval`). The command waits until a human answers or `APPROVAL_TIMEOUT_SECONDS` (1800 s; formerly `SSH_APPROVAL_TIMEOUT`) runs out. Once a host is approved, it stays approved for the rest of that job. A denial makes the command fail, and the agent is told to report that instead of trying again. If nobody answers in time, the whole job is cancelled with "approval timed out", so a headless job never holds its workspace waiting for a human who isn't there.
+When the agent first runs a command on a host in `SSH_APPROVAL_HOSTS`, the job switches to `input_required` (before 0.5.0: `needs_approval`). The command waits until a human answers or `APPROVAL_TIMEOUT_SECONDS` (1800 s; formerly `SSH_APPROVAL_TIMEOUT`) runs out. An approval allows **this one command** (with its stdin script, bound by digest); the next command asks again, unless the user chose the job grant (see [Job grants](#job-grants-allow-for-this-job-on-this-host)). A denial makes the command fail, and the agent is told to report that instead of trying again. If nobody answers in time, the whole job is cancelled with "approval timed out", so a headless job never holds its workspace waiting for a human who isn't there.
 
 Where the question shows up:
 
 - **MCP clients that support elicitation** (for example Claude Code) ask the user directly in their own UI. The answer comes from the person, not from the model that called the tool.
 - **Other MCP clients (Hermes, Bifrost)** get `status: "input_required"` (`legacy_status: "needs_approval"`) with the host and command, and are told to ask the user. The answer goes to `POST /jobs/<id>/approve`. If you set `APPROVAL_TOOL=true`, there is also a `agent_approve` tool for passing on the user's answer. It's off by default, because the calling model could otherwise approve on its own.
-- **Open WebUI and other `/v1` chats:** the reply ends with the command and the question. Reply **approve** or **deny** in the same chat, and the same job continues.
-- **Job API:** check with `GET /jobs/<id>` and answer with `POST /jobs/<id>/approve`.
+- **Open WebUI and other `/v1` chats:** the reply ends with the command and the question. Reply **approve** or **deny** in the same chat, and the same job continues. **approve all** (or **freigeben für Auftrag**) also grants the host for this job.
+- **Job API:** check with `GET /jobs/<id>` and answer with `POST /jobs/<id>/approve` (`{"approve": true, "digest": "<approval.digest>", "scope": "once"}`; `scope` is `once` (default) or `job_host`).
+
+### Job grants ("Allow for this job on this host")
+
+Since 0.7.7 every approval answer can carry an opt-in scope:
+
+| Scope | Where | Effect |
+| --- | --- | --- |
+| `once` (default) | everywhere | Allows this one command. |
+| `job_host` | elicitation field `grant: true`; `POST /jobs/<id>/approve` `"scope": "job_host"`; `agent_approve(scope="job_host")`; `/v1` chat **approve all** / **freigeben für Auftrag** | Allows this command, and every further command **of this job** on **this host** (alias and `HostName`) **as this user** without asking. |
+
+With a grant, each further command still goes through the guard: its stdin script is captured, digest-bound and stored, and it is recorded as a `tool` event "auto-approved (job grant): ssh root@prod: bash -s << script: 12 lines, … sha256 …" (`auto_approved: "job grant"`, with `script` and `digest`; localized for people) in the job events, MCP progress and the `/v1` chat, and in the worker log. The job shows its grants in `GET /jobs/<id>` and `agent_jobs` (`grants: ["root@prod"]`).
+
+Security limits: a grant **never** applies to another host, another user on the same host, another job (also not a follow-up job in the same session or workspace), or after the job ended (it is cleared when the job ends, whatever the reason; it is not restored after a restart). A denial never grants. stdin that cannot be shown in full (over 64 KiB or not ended) is refused even with a grant. Use it only for hosts and tasks where you would approve every command anyway; "once" stays the default.
 
 ### What the approval shows
 
@@ -729,7 +744,7 @@ The guard sees what the agent runs with the normal commands. It is a guardrail f
 
 ## Configuration
 
-See [.env.example](.env.example). The most important settings: `CURSOR_API_KEY`, `WORKER_TOKEN`, `CURSOR_MODEL`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OPENAI_API_KEY`, `CODEX_MODEL`, `CODEX_AUTH_JSON`, `CODEX_SANDBOX`, `CODEX_CONFIG`, `DEFAULT_ENGINE`, `FALLBACK_ENGINES`, `FALLBACK_PROMOTE` (turn), `FALLBACK_BACKOFF` (5m,15m,60m), `FALLBACK_LOCK_SECONDS` (120), `TOOL_PROFILE`, `MAX_CONCURRENT_JOBS` (2), `JOB_MAX_RUNTIME_SECONDS` (3600), `JOB_IDLE_TIMEOUT_SECONDS` (900), `APPROVAL_TIMEOUT_SECONDS` (1800), `MCP_WAIT_SECONDS` (20), `MCP_MAX_WAIT_SECONDS` (25), `MCP_WAIT_WITH_PROGRESS` (true), `MCP_PROGRESS_INTERVAL_SECONDS` (10), `MCP_PROTOCOL_MODERN` (auto), `MCP_CANCEL_ON_CANCELLED` (true), `MCP_CANCEL_ON_DISCONNECT` (true), `JOB_STATUS_NAMES` (mcp), `TASK_POLL_INTERVAL_MS` (5000), `WORKSPACE_DIR`, `GIT_REPO`, `SSH_KEY`, `SSH_KEYS_DIR`, `SSH_CONFIG`, `SSH_KNOWN_HOSTS`, `SSH_APPROVAL_HOSTS`, `SSH_READONLY_ENABLED` (true), `SSH_READONLY_COMMANDS`, `SSH_READONLY_HOSTS`, `APPROVAL_TOOL`, `WORKER_INSTRUCTIONS`, `REWRITE_LOOPBACK_HOST`.
+See [.env.example](.env.example). The most important settings: `CURSOR_API_KEY`, `WORKER_TOKEN`, `CURSOR_MODEL`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OPENAI_API_KEY`, `CODEX_MODEL`, `CODEX_AUTH_JSON`, `CODEX_SANDBOX`, `CODEX_CONFIG`, `DEFAULT_ENGINE`, `FALLBACK_ENGINES`, `FALLBACK_PROMOTE` (turn), `FALLBACK_BACKOFF` (5m,15m,60m), `FALLBACK_LOCK_SECONDS` (120), `TOOL_PROFILE`, `MAX_CONCURRENT_JOBS` (2), `JOB_MAX_RUNTIME_SECONDS` (3600), `JOB_IDLE_TIMEOUT_SECONDS` (900), `APPROVAL_TIMEOUT_SECONDS` (1800), `MCP_WAIT_SECONDS` (20), `MCP_MAX_WAIT_SECONDS` (25), `MCP_WAIT_WITH_PROGRESS` (true), `MCP_PROGRESS_INTERVAL_SECONDS` (10), `MCP_INPUT_ROUNDS_MAX` (8), `MCP_PROTOCOL_MODERN` (auto), `MCP_CANCEL_ON_CANCELLED` (true), `MCP_CANCEL_ON_DISCONNECT` (true), `JOB_STATUS_NAMES` (mcp), `TASK_POLL_INTERVAL_MS` (5000), `WORKSPACE_DIR`, `GIT_REPO`, `SSH_KEY`, `SSH_KEYS_DIR`, `SSH_CONFIG`, `SSH_KNOWN_HOSTS`, `SSH_APPROVAL_HOSTS`, `SSH_READONLY_ENABLED` (true), `SSH_READONLY_COMMANDS`, `SSH_READONLY_HOSTS`, `APPROVAL_TOOL`, `WORKER_INSTRUCTIONS`, `REWRITE_LOOPBACK_HOST`.
 
 ## Development
 

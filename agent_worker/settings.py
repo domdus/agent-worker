@@ -158,6 +158,10 @@ class Settings:
     # instead of returning after MCP_WAIT_SECONDS. false: the old behaviour for every client.
     mcp_wait_with_progress: bool = True
     mcp_progress_interval: int = 10
+    # MCP 2026-07-28 multi-round-trip (InputRequiredResult): at most this many approval rounds per tools/call
+    # chain (one per approval, never re-asked). Clients give up after their own cap (SDK default 10); past
+    # this budget the call ends with the normal result (status input_required + approval) instead.
+    mcp_input_rounds_max: int = 8
     # MCP 2026-07-28 ("modern", per-request envelope, no initialize/session): "auto" serves it next to the
     # initialize-era versions (and repairs routing headers a proxy dropped), "off" answers every
     # 2026-07-28 request with UNSUPPORTED_PROTOCOL_VERSION naming the handshake versions, so clients fall
@@ -297,6 +301,7 @@ class Settings:
             mcp_cancel_on_disconnect=_bool("MCP_CANCEL_ON_DISCONNECT", True),
             mcp_wait_with_progress=_bool("MCP_WAIT_WITH_PROGRESS", True),
             mcp_progress_interval=_int("MCP_PROGRESS_INTERVAL_SECONDS", 10, 1),
+            mcp_input_rounds_max=_int("MCP_INPUT_ROUNDS_MAX", 8, 0),
             mcp_protocol_modern=_modern(os.environ.get("MCP_PROTOCOL_MODERN", "")),
             job_status_names=_status_names(os.environ.get("JOB_STATUS_NAMES", "")),
             task_poll_interval_ms=_int("TASK_POLL_INTERVAL_MS", 5000, 500),

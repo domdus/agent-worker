@@ -9,7 +9,7 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -74,6 +74,9 @@ class Decision(BaseModel):
     note: str = Field(default="", max_length=300)
     # Optional: the approval's digest (from GET /jobs/{id} "approval.digest"); refused if another call waits.
     digest: str = Field(default="", max_length=64)
+    # "once" (default): this call only. "job_host": also every further call of this job to the same host
+    # and user, without asking (still recorded); never other hosts, other jobs, or after the job ended.
+    scope: Literal["once", "job_host"] = "once"
     wait: int = Field(default=0, ge=0, le=600)
 
 
@@ -601,7 +604,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     async def approve_job(job_id: str, body: Decision) -> dict[str, Any]:
         """A human's answer to a job in input_required (needs_approval before 0.5.0)."""
         try:
-            job = manager.decide(job_id, body.approve, body.note, body.digest)
+            job = manager.decide(job_id, body.approve, body.note, body.digest, body.scope)
         except JobError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         await asyncio.sleep(0)
