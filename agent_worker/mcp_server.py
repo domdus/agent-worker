@@ -123,6 +123,9 @@ JobAnswer = Annotated[mtypes.CallToolResult, JobResult]
 
 class ApprovalAnswer(BaseModel):
     approve: bool = Field(title="Allow", description="Allow this command on that server?")
+    grant: bool = Field(default=False, title="Allow for this job on this host",
+                        description="Also allow every further command of this job on this host (same user) "
+                                    "without asking; each one is still logged. Off: allow once.")
     note: str = Field(default="", title="Note", description="Optional note for the agent")
 
 
@@ -139,6 +142,8 @@ def _answer_model(lang: str) -> type[BaseModel]:
             __base__=BaseModel,
             approve=(bool, Field(title=i18n.t(lang, "approval.allow_title"),
                                  description=i18n.t(lang, "approval.allow_description"))),
+            grant=(bool, Field(default=False, title=i18n.t(lang, "approval.grant_title"),
+                               description=i18n.t(lang, "approval.grant_description"))),
             note=(str, Field(default="", title=i18n.t(lang, "approval.note_title"),
                              description=i18n.t(lang, "approval.note_description"))),
         )
@@ -153,6 +158,9 @@ def _schema(lang: str = i18n.DEFAULT) -> dict[str, Any]:
         "properties": {
             "approve": {"type": "boolean", "title": i18n.t(lang, "approval.allow_title"),
                         "description": i18n.t(lang, "approval.allow_description")},
+            # Opt-in grant: "Allow once" (false, the default) or "Allow for this job on this host" (true).
+            "grant": {"type": "boolean", "default": False, "title": i18n.t(lang, "approval.grant_title"),
+                      "description": i18n.t(lang, "approval.grant_description")},
             "note": {"type": "string", "title": i18n.t(lang, "approval.note_title"),
                      "description": i18n.t(lang, "approval.note_description")},
         },
@@ -188,20 +196,57 @@ def _lang(ctx: Context | None) -> str:
     return i18n.from_headers(headers)
 
 
-def _answer_from(result: Any) -> tuple[bool, str] | None:
-    """(allow, note) from an elicitation answer, or None when the user dismissed it."""
-    action = getattr(result, "action", "")
+def _scope_of(grant: Any, scope: Any = None) -> str:
+    """The approval scope from the form: the grant boolean, or a scope string some clients send instead."""
+    if str(scope or "").strip().lower() == "job_host" or grant is True or str(grant).lower() == "true":
+        return "job_host"
+    return "once"
+
+
+def _answer_from(result: Any) -> tuple[bool, str, str] | None:
+    """(allow, note, scope) from an elicitation answer, or None when the user dismissed it."""
+    if isinstance(result, dict):
+        # A raw ElicitResult (a proxy may hand it over undecoded).
+        action, data, content = result.get("action", ""), None, result.get("content")
+    else:
+        action = getattr(result, "action", "")
+        data, content = getattr(result, "data", None), getattr(result, "content", None)
     if action not in {"accept", "decline"}:
         return None
     if action == "decline":
-        return False, "declined"
-    data = getattr(result, "data", None)
-    content = getattr(result, "content", None)
+        return False, "declined", "once"
     if data is not None:
-        return bool(getattr(data, "approve", False)), str(getattr(data, "note", "") or "")
+        allow = bool(getattr(data, "approve", False))
+        scope = _scope_of(getattr(data, "grant", False), getattr(data, "scope", None))
+        return allow, str(getattr(data, "note", "") or ""), scope if allow else "once"
     if isinstance(content, dict):
-        return bool(content.get("approve")), str(content.get("note") or "")
-    return False, ""
+        allow = bool(content.get("approve"))
+        scope = _scope_of(content.get("grant"), content.get("scope"))
+        return allow, str(content.get("note") or ""), scope if allow else "once"
+    return False, "", "once"
+
+
+class _Chain:
+    """One tools/call and its 2026-07-28 retries (InputRequiredResult rounds), carried in the sealed
+    requestState: how many rounds it used and which approvals it already asked. Each approval is asked at
+    most once per chain, and never past MCP_INPUT_ROUNDS_MAX rounds, so a client never hits its own
+    round cap (SDK default 10); past that the call ends with the normal result instead."""
+
+    def __init__(self, rounds: int = 0, asked: list[str] | None = None) -> None:
+        self.rounds = rounds
+        self.asked = list(asked or [])
+
+    @classmethod
+    def load(cls, ref: dict[str, Any]) -> "_Chain":
+        try:
+            rounds = max(0, int(ref.get("rounds") or 0))
+        except (TypeError, ValueError):
+            rounds = 0
+        asked = [str(a) for a in (ref.get("asked") or []) if isinstance(a, str)]
+        if ref.get("approval") and str(ref["approval"]) not in asked:
+            asked.append(str(ref["approval"]))
+        # Before 0.7.7 the state had no counter: it was at least one round.
+        return cls(max(rounds, 1), asked)
 
 
 def _can_elicit(ctx: Context | None) -> bool:
@@ -351,10 +396,13 @@ def job_payload(
     if job.status == st.INPUT_REQUIRED and job.pending_approval:
         out["approval"] = job.pending_approval
         out["hint"] = (
-            "The agent is paused until a human approves this remote command. Show it to the user and ask. "
-            "Do not decide yourself. The user answers with POST /jobs/{id}/approve on the worker"
-            + (" or you pass their answer to agent_approve" if approval_tool else "")
-            + "; then call agent_job to wait for the result."
+            "The agent is paused until a human approves this remote command (approval.review shows it, with "
+            "the script and approval.digest). Show it to the user and ask. Do not decide yourself. The user "
+            "answers with POST /jobs/{id}/approve on the worker ({\"approve\": true, \"digest\": ..., "
+            "\"scope\": \"once\" or \"job_host\"})"
+            + (" or you pass their answer to agent_approve (with digest and scope)" if approval_tool else "")
+            + "; then call agent_job to wait for the result (it asks again by elicitation where the client "
+            "supports it)."
         ).replace("{id}", job.id)
         return out
     if job.done:
@@ -436,15 +484,16 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         reporter = reporter or _Reporter(ctx)
         await reporter.send(job, _step_text(job, reporter.lang))
 
-    def _apply(job: Job, decided: tuple[bool, str], digest: str = "") -> bool:
+    def _apply(job: Job, decided: tuple[bool, str, str], digest: str = "") -> bool:
+        allow, note, scope = decided
         try:
-            manager.decide(job.id, *decided, digest=digest)
+            manager.decide(job.id, allow, note, digest=digest, scope=scope)
         except JobError:
             return False
         return True
 
     async def _ask_human(
-        job: Job, ctx: Context | None, reporter: _Reporter | None = None
+        job: Job, ctx: Context | None, reporter: _Reporter | None = None, chain: _Chain | None = None
     ) -> bool | mtypes.InputRequiredResult:
         """Ask the user through the MCP client (elicitation), never the calling model.
 
@@ -474,13 +523,27 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
                     await reporter.send(job, i18n.t(reporter.lang, "progress.waiting_answer"))
             answer = asking.result()
         except NoBackChannelError:
+            # 2026-07-28: one InputRequiredResult round per approval, never a second one for the same
+            # approval, and never past the round budget (the client aborts the whole call at its own cap).
+            chain = chain or _Chain()
+            if approval["id"] in chain.asked:
+                logger.info("job %s: approval %s was asked in this call already; ending the call with the "
+                            "job status instead of another round", job.id, approval["id"])
+                return False
+            if chain.rounds >= settings.mcp_input_rounds_max:
+                logger.info("job %s: %d input rounds used in this call (MCP_INPUT_ROUNDS_MAX=%d); ending the "
+                            "call with the job status, approval %s stays open", job.id, chain.rounds,
+                            settings.mcp_input_rounds_max, approval["id"])
+                return False
+            state = {"job": job.id, "approval": approval["id"], "rounds": chain.rounds + 1,
+                     "asked": [*chain.asked, approval["id"]][-50:]}
             return mtypes.InputRequiredResult(
                 input_requests={
                     f"approve-{approval['id']}": mtypes.ElicitRequest(
                         params=mtypes.ElicitRequestFormParams(message=message, requested_schema=_schema(lang))
                     )
                 },
-                request_state=_STATE + json.dumps({"job": job.id, "approval": approval["id"]}),
+                request_state=_STATE + json.dumps(state),
             )
         except asyncio.CancelledError:
             asking.cancel()
@@ -495,31 +558,38 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         await asyncio.sleep(0)
         return True
 
-    async def _resume(ctx: Context | None) -> Job | None:
-        """On a retry after InputRequiredResult: apply the user's answer, return the job it belongs to."""
+    async def _resume(ctx: Context | None) -> tuple[Job | None, _Chain]:
+        """On a retry after InputRequiredResult: apply the user's answer, return the job it belongs to and
+        the call's round state."""
         try:
             state = ctx.request_state if ctx is not None else None
         except Exception:
             state = None
         if not state or not state.startswith(_STATE):
-            return None
+            return None, _Chain()
         try:
             ref = json.loads(state[len(_STATE) :])
         except ValueError:
-            return None
+            return None, _Chain()
+        if not isinstance(ref, dict):
+            return None, _Chain()
+        chain = _Chain.load(ref)
         job = manager.get(str(ref.get("job") or ""))
         if job is None:
-            return None
+            return None, chain
         response = (ctx.input_responses or {}).get(f"approve-{ref.get('approval')}")
         pending = job.pending_approval or {}
         if response is not None and pending.get("id") == ref.get("approval"):
             decided = _answer_from(response)
-            if decided is not None and _apply(job, decided):
+            if decided is None:
+                logger.info("job %s: approval question dismissed; it stays open", job.id)
+            elif _apply(job, decided, str(pending.get("digest") or "")):
                 await asyncio.sleep(0)
-        return job
+        return job, chain
 
     async def _wait(
-        job: Job, seconds: float, ctx: Context | None, reporter: _Reporter | None = None
+        job: Job, seconds: float, ctx: Context | None, reporter: _Reporter | None = None,
+        chain: _Chain | None = None,
     ) -> mtypes.InputRequiredResult | None:
         """Wait in slices so the client sees progress; stop to ask when the job needs approval."""
         cap = float(settings.mcp_max_wait)
@@ -527,7 +597,7 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         reporter = reporter or _Reporter(ctx)
         while not job.done:
             if job.status == st.INPUT_REQUIRED:
-                asked = await _ask_human(job, ctx)
+                asked = await _ask_human(job, ctx, chain=chain)
                 if isinstance(asked, mtypes.InputRequiredResult):
                     return asked
                 if not asked:
@@ -542,37 +612,43 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
             await _progress(ctx, job, reporter)
         return None
 
-    async def _follow(job: Job, ctx: Context | None) -> mtypes.InputRequiredResult | None:
+    async def _follow(job: Job, ctx: Context | None, chain: _Chain | None = None) -> mtypes.InputRequiredResult | None:
         """agent_run with a progressToken: stay with the job until it ends (MCP progress, no wait cap).
 
         A notification goes out whenever the status or the last step changes and at least every
-        MCP_PROGRESS_INTERVAL_SECONDS as keepalive. The job's own watchdogs (JOB_MAX_RUNTIME_SECONDS,
-        JOB_IDLE_TIMEOUT_SECONDS, APPROVAL_TIMEOUT_SECONDS) still end it. An approval is asked once by
-        elicitation when the client can; otherwise (or when the user dismissed it) the progress message
-        says what the job waits for and the other approval paths stay open.
+        MCP_PROGRESS_INTERVAL_SECONDS as keepalive (keepalives are progress, never new questions). The
+        job's own watchdogs (JOB_MAX_RUNTIME_SECONDS, JOB_IDLE_TIMEOUT_SECONDS, APPROVAL_TIMEOUT_SECONDS)
+        still end it. An approval is asked once by elicitation when the client can (2026-07-28: one
+        InputRequiredResult round per approval, within MCP_INPUT_ROUNDS_MAX). When it cannot be asked (no
+        elicitation, the user dismissed it, the round budget is used up) the call ends with the job's
+        status (input_required and the approval with script and digest); the approval stays answerable
+        with agent_approve or POST /jobs/<id>/approve, and agent_job asks again in a new call.
         """
         reporter = _Reporter(ctx)
         interval = float(settings.mcp_progress_interval)
         loop = asyncio.get_running_loop()
-        asked: set[str] = set()
         lang = reporter.lang
         await reporter.send(job, _step_text(job, lang))
         sent_at = loop.time()
         while not job.done and not manager.closing:
             approval = job.pending_approval if job.status == st.INPUT_REQUIRED else None
-            if approval is not None and approval.get("id") not in asked:
-                asked.add(approval.get("id"))
+            if approval is not None:
+                answer: bool | mtypes.InputRequiredResult = False
                 if _can_elicit(ctx):
                     what = _step_text(job, lang).removeprefix("input_required: ")
                     await reporter.send(job, i18n.t(lang, "progress.asking", what=what))
-                    answer = await _ask_human(job, ctx, reporter)
+                    answer = await _ask_human(job, ctx, reporter, chain)
                     if isinstance(answer, mtypes.InputRequiredResult):
                         return answer
                     sent_at = loop.time()
-                    if answer:
-                        continue
+                if answer:
+                    continue
+                pending = job.pending_approval or {}
+                if job.done or pending.get("id") != approval.get("id"):
+                    continue
+                # Nobody can answer in this call: end it cleanly with the job status.
                 await reporter.send(job, _step_text(job, lang))
-                sent_at = loop.time()
+                return None
             job.changed.clear()
             # Anything new since the last notification (it may have come while that one was sent)?
             if _step_text(job, lang) == reporter.sent_text and not job.done and job.pending_approval is approval:
@@ -672,7 +748,7 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         reporter = _Reporter(ctx)
         follow = settings.mcp_wait_with_progress and _progress_token(ctx) is not None
         try:
-            job = await _resume(ctx)
+            job, chain = await _resume(ctx)
             if job is None:
                 try:
                     job = manager.submit(
@@ -697,10 +773,10 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
                 if not follow:
                     await _progress(ctx, job, reporter)
             if follow:
-                asked = await _follow(job, ctx)
+                asked = await _follow(job, ctx, chain)
             else:
                 wait = settings.mcp_wait_seconds if wait_seconds is None else wait_seconds
-                asked = await _wait(job, wait, ctx, reporter)
+                asked = await _wait(job, wait, ctx, reporter, chain)
             return asked if asked is not None else tool_result(payload(job, recent=5))
         except asyncio.CancelledError:
             # MCP cancellation: the SDK cancels this handler on notifications/cancelled for the call, and on
@@ -720,10 +796,11 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
     async def agent_job(
         job_id: str, wait_seconds: int = 0, ctx: Context | None = None
     ) -> JobAnswer | mtypes.InputRequiredResult:
-        job = await _resume(ctx) or manager.get(job_id)
+        resumed, chain = await _resume(ctx)
+        job = resumed or manager.get(job_id)
         if job is None:
             return tool_result({"status": "unknown", "error": f"No job {job_id!r}."})
-        asked = await _wait(job, wait_seconds, ctx)
+        asked = await _wait(job, wait_seconds, ctx, chain=chain)
         return asked if asked is not None else tool_result(payload(job, recent=5))
 
     @server.tool(
@@ -791,19 +868,31 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
                 idempotent_hint=False, open_world_hint=True),
             description=(
                 "Pass the USER's answer to a job waiting for approval (status input_required). Only call this "
-                "after asking the user and getting their explicit answer; never decide on your own."
+                "after asking the user and getting their explicit answer; never decide on your own. digest: "
+                "approval.digest from the job status, so the answer only applies to the command the user saw "
+                "(refused if another one waits by then). scope: 'once' (default) allows this command only; "
+                "'job_host' only when the user explicitly chose 'allow for this job on this host': further "
+                "commands of this job on the same host and user then run without asking (each is still "
+                "recorded); never other hosts or other jobs, and it ends with the job."
             )
         )
         async def agent_approve(
-            job_id: str, approve: bool, note: str = "", wait_seconds: int | None = None, ctx: Context | None = None
+            job_id: str, approve: bool, note: str = "", wait_seconds: int | None = None,
+            digest: str = "", scope: Literal["once", "job_host"] = "once", ctx: Context | None = None
         ) -> JobAnswer | mtypes.InputRequiredResult:
-            try:
-                job = manager.decide(job_id, approve, note)
-            except JobError as exc:
-                return tool_result({"status": "rejected", "error": str(exc)})
-            await asyncio.sleep(0)
+            # A 2026-07-28 retry of this call (after an InputRequiredResult for the job's next approval)
+            # carries that answer; the decision in the arguments was applied by the first round already.
+            resumed, chain = await _resume(ctx)
+            if resumed is not None and resumed.id == job_id:
+                job = resumed
+            else:
+                try:
+                    job = manager.decide(job_id, approve, note, digest=digest, scope=scope)
+                except JobError as exc:
+                    return tool_result({"status": "rejected", "error": str(exc)})
+                await asyncio.sleep(0)
             wait = settings.mcp_wait_seconds if wait_seconds is None else wait_seconds
-            asked = await _wait(job, wait, ctx)
+            asked = await _wait(job, wait, ctx, chain=chain)
             return asked if asked is not None else tool_result(payload(job, recent=5))
 
     @server.tool(

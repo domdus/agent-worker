@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.7 (2026-12-05)
+
+2026-07-28 MCP clients no longer abort on jobs with many approvals; opt-in job grants per host.
+
+### Fixed
+
+- **"Multi-round-trip request 'tools/call' still required input after 10 rounds (inputRequired.maxRounds)".** Clients on the 2026-07-28 protocol (Claude Agent SDK / Claude Code CLI behind the AI Workspace runtime proxy) count `InputRequiredResult` rounds per tool call and abort the call past their cap (SDK default 10). The worker answered every approval of a job with a new round in the same call (and asked a dismissed question again), so a job with many approvals made `agent_run`/`agent_job` abort; afterwards no call was open, the agent was cancelled with the call or its next approvals showed nowhere and expired. Now each approval is asked at most once per call (the round number and the approvals already asked travel in the sealed `requestState`), keepalives are only progress notifications, and a call uses at most `MCP_INPUT_ROUNDS_MAX` (8) rounds. When it cannot ask (budget used up, question dismissed, client without elicitation) the call ends cleanly with `status: "input_required"` and the approval (command, script, `review`, `digest`); the job keeps waiting and the approval stays answerable with `agent_approve`, `POST /jobs/<id>/approve`, or a new `agent_job` call, which asks again with a fresh budget.
+- `agent_approve` retried by a 2026-07-28 client (for the job's next approval) no longer applies its arguments a second time (which was refused for a digest mismatch).
+- An elicitation answer delivered as a raw JSON object (proxies) is understood; answers from `requestState` are bound to the approval's digest.
+
+### Added
+
+- **Job grants: "Allow for this job on this host"** (opt-in; "Allow once" stays the default). Scoped to the job, the host (alias and `HostName`) and the user; cleared when the job ends; never other hosts, users or jobs. Further commands there run without asking but each is recorded as a `tool` event "auto-approved (job grant): <command + script summary>" (`auto_approved: "job grant"`, with `script` and `digest`) in job events, MCP progress and `/v1` chat, and logged. Script capture and digest binding are unchanged. Where: elicitation field `grant` (boolean, localized in all 15 languages), `POST /jobs/<id>/approve` `"scope": "once" | "job_host"` (422 for anything else), `agent_approve(scope=..., digest=...)`, `/v1` chat **approve all** / **freigeben für Auftrag**. Jobs show `grants` in `GET /jobs/<id>` and `agent_jobs`.
+- `MCP_INPUT_ROUNDS_MAX` (default 8).
+
+### Changed
+
+- **An approval allows one command.** Before, approving a host also let every later command of the job on that host run without asking (`approved_hosts`). Now that needs the explicit job grant; `approved_hosts` is kept as information only.
+- `agent_run` with a `progressToken` and a client without elicitation (or a dismissed question) now ends the call with `input_required` and the approval instead of keeping it open until someone answers elsewhere.
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.7` (or `:latest`): `docker compose pull && docker compose up -d --no-build` with the existing `.env`. Recreating the container stops running jobs; do it when none are open.
+- Users who relied on "approve once per host" answer with the job grant (elicitation checkbox, `scope: "job_host"`, **approve all**).
+
 ## 0.7.6 (2026-12-04)
 
 Security fix for SSH approval transparency: a script on stdin behind a wrapper was not shown.

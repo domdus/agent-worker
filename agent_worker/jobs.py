@@ -59,6 +59,19 @@ class JobError(ValueError):
         self.status = status
 
 
+SCOPE_ONCE = "once"
+SCOPE_JOB_HOST = "job_host"
+SCOPES = (SCOPE_ONCE, SCOPE_JOB_HOST)
+
+
+def grant_key(alias: str, hostname: str, user: str) -> tuple[str, str, str]:
+    return ((alias or "").strip().lower(), (hostname or alias or "").strip().lower(), (user or "").strip().lower())
+
+
+def grant_labels(grants: set[tuple[str, str, str]]) -> list[str]:
+    return sorted(f"{user}@{alias}" if user else alias for alias, _, user in grants)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -206,6 +219,9 @@ class Job:
     events: list[dict[str, Any]] = field(default_factory=list)
     pending_approval: dict[str, Any] | None = None
     approved_hosts: set[str] = field(default_factory=set)
+    # Opt-in grants ("Allow for this job on this host", scope job_host): (alias, hostname, user), lower case.
+    # Only this job, only that host and user, only while the job runs; cleared when it ends.
+    grants: set[tuple[str, str, str]] = field(default_factory=set)
     changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     task_handle: asyncio.Task | None = field(default=None, repr=False)
     approval_future: asyncio.Future | None = field(default=None, repr=False)
@@ -349,6 +365,7 @@ class Job:
             "duration_ms": self.duration_ms,
             "events": len(self.events),
             "approved_hosts": sorted(self.approved_hosts),
+            "grants": grant_labels(self.grants),
             # Engine fallback (FALLBACK_ENGINES): which engines ran, and every try with why it ended.
             "engines_used": self.engines_used() or None,
             "fallback": self.attempts or None,
@@ -625,8 +642,10 @@ class JobManager:
 
     def _finish(self, job: Job, status: str, **fields: Any) -> None:
         if job.approval_future is not None and not job.approval_future.done():
-            job.approval_future.set_result((False, "The job ended."))
+            job.approval_future.set_result((False, "The job ended.", SCOPE_ONCE))
         job.pending_approval = None
+        # A grant lives as long as its job, never longer.
+        job.grants.clear()
         job.set_status(status)
         job.finished_at = _now()
         for key, value in fields.items():
@@ -1077,7 +1096,7 @@ class JobManager:
         reason, job.stop_i18n = i18n.split(reason)
         job.stop_status, job.stop_reason = st.normalize(status) or st.CANCELLED, reason
         if job.approval_future is not None and not job.approval_future.done():
-            job.approval_future.set_result((False, reason))
+            job.approval_future.set_result((False, reason, SCOPE_ONCE))
         job.stop.set()
         logger.info("job %s stopping: %s", job.id, reason)
         return True
@@ -1150,6 +1169,7 @@ class JobManager:
             "last_step": step or None,
             "last_event_at": last or None,
             "waiting_for_approval": approval is not None,
+            "grants": grant_labels(job.grants) or None,
             "approval": {
                 "tool": approval.get("tool"),
                 "host": approval.get("host"),
@@ -1265,6 +1285,9 @@ class JobManager:
             if needs:
                 return False, f"{alias} needs approval, and no running job was found to ask in."
             return True, ""
+        key = grant_key(alias, hostname, user)
+        # A job grant covers this job, this host and this user only, and only a call that can be shown in full.
+        granted = needs and key in job.grants and not job.done and (review is None or complete)
         event: dict[str, Any] = {"type": "tool", "name": tool, "phase": "start", "text": label,
                                  "host": alias, "hostname": hostname, "command": command}
         if info:
@@ -1274,7 +1297,13 @@ class JobManager:
         if readonly:
             message = i18n.msg("step.auto_readonly", label=label)
             event.update(text=i18n.english(message), i18n=message, auto_approved=readonly)
+        elif granted:
+            message = i18n.msg("step.auto_grant", label=label)
+            event.update(text=i18n.english(message), i18n=message, auto_approved="job grant", digest=digest)
         await self._emit(job, event)
+        if granted:
+            logger.info("job %s auto-approved (job grant): %s digest=%s", job.id, label, digest[:16])
+            return True, ""
         if not needs:
             return True, ""
         if review is not None and not complete:
@@ -1284,7 +1313,12 @@ class JobManager:
                 "split the work, or copy files with scp."
             )
         async with job.approval_lock:
-            if alias.lower() in job.approved_hosts:
+            if key in job.grants and not job.done:
+                # Granted while this call waited for the lock.
+                message = i18n.msg("step.auto_grant", label=label)
+                await self._emit(job, {"type": "tool", "name": tool, "phase": "start", "text": i18n.english(message),
+                                       "i18n": message, "host": alias, "auto_approved": "job grant", "digest": digest})
+                logger.info("job %s auto-approved (job grant): %s digest=%s", job.id, label, digest[:16])
                 return True, ""
             if job.done:
                 return False, "The job ended."
@@ -1311,14 +1345,14 @@ class JobManager:
                                    "i18n": i18n.msg("step.approval_needed", label=label)})
             logger.info("job %s waits for approval: %s", job.id, label)
             try:
-                allow, note = await asyncio.wait_for(
+                allow, note, scope = await asyncio.wait_for(
                     asyncio.shield(job.approval_future), self.settings.approval_timeout
                 )
             except asyncio.TimeoutError:
                 # Nobody answered: the whole job ends, it does not go on without the command.
                 timed_out = self._approval_timeout_reason(job)
                 note = i18n.english(timed_out)
-                allow = False
+                allow, scope = False, SCOPE_ONCE
                 self.request_stop(job, st.CANCELLED, timed_out)
             finally:
                 job.approval_future = None
@@ -1330,7 +1364,13 @@ class JobManager:
                     self.store.save(job)
             if allow:
                 job.approved_hosts.add(alias.lower())
-                await self._emit(job, _step("step.approved", alias=alias, note=f" ({note})" if note else ""))
+                if scope == SCOPE_JOB_HOST and not job.done:
+                    job.grants.add(key)  # decide() set it already; the same key
+                    logger.info("job %s: grant for %s (this job only)", job.id, target)
+                    await self._emit(job, _step("step.approved_grant", target=target,
+                                                note=f" ({note})" if note else ""))
+                else:
+                    await self._emit(job, _step("step.approved", alias=alias, note=f" ({note})" if note else ""))
                 return True, ""
             await self._emit(job, _step("step.denied", alias=alias, note=f" ({note})" if note else ""))
             return False, (
@@ -1339,8 +1379,13 @@ class JobManager:
                 + " Do not retry or work around this; report it in your answer."
             )
 
-    def decide(self, job_id: str, allow: bool, note: str = "", digest: str = "") -> Job:
-        """A human's answer. digest (optional): the approval it answers; a different pending call is refused."""
+    def decide(self, job_id: str, allow: bool, note: str = "", digest: str = "", scope: str = SCOPE_ONCE) -> Job:
+        """A human's answer. digest (optional): the approval it answers; a different pending call is refused.
+        scope: "once" (default) allows this call only; "job_host" also allows every further call of this job
+        to the same host and user without asking (each one is still recorded)."""
+        scope = (scope or SCOPE_ONCE).strip().lower()
+        if scope not in SCOPES:
+            raise JobError(f"scope must be one of {', '.join(SCOPES)}.", status=422)
         job = self.jobs.get(job_id)
         if job is None:
             raise JobError("Job not found.", status=404)
@@ -1350,7 +1395,12 @@ class JobManager:
         pending = job.pending_approval or {}
         if digest and pending.get("digest") and digest.strip().lower() != pending["digest"]:
             raise JobError("The pending approval is for a different command or stdin (digest mismatch).", status=409)
-        future.set_result((bool(allow), (note or "").strip()[:300]))
+        scope = scope if allow else SCOPE_ONCE
+        if scope == SCOPE_JOB_HOST:
+            # In effect at once: a next call to the same host and user may come before this one resumes.
+            job.grants.add(grant_key(str(pending.get("host") or ""), str(pending.get("hostname") or ""),
+                                     str(pending.get("user") or "")))
+        future.set_result((bool(allow), (note or "").strip()[:300], scope))
         # Switch now, not when the waiting call wakes up, so a caller that reads the job next sees it moving.
         job.pending_approval = None
         job.set_status(st.WORKING)

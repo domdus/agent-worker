@@ -56,9 +56,23 @@ _NO = {"deny", "denied", "no", "n", "stop", "cancel", "abort", "nein", "nee", "n
        "아니요", "아니오", "否", "不", "拒绝", "拒絕", "xeyr", "yox"}
 
 
+# Yes, and allow the rest of this job on the same host and user too (scope job_host). Never across jobs.
+_GRANT = {"approve all", "allow all", "approve for job", "allow for job", "freigeben für auftrag",
+          "für auftrag freigeben", "alles freigeben", "alle freigeben"}
+
+
+def _word(text: str) -> str:
+    return " ".join(str(text or "").strip().lower().strip(".!").split())
+
+
+def grant_word(text: str) -> bool:
+    """True for an answer that also grants this job's further commands on the same host."""
+    return _word(text) in _GRANT
+
+
 def decision_word(text: str) -> bool | None:
-    word = " ".join(str(text or "").strip().lower().strip(".!").split())
-    if word in _YES:
+    word = _word(text)
+    if word in _YES or word in _GRANT:
         return True
     if word in _NO:
         return False
@@ -72,6 +86,7 @@ def approval_prompt(job: Job, lang: str = i18n.DEFAULT) -> str:
     return (
         "\n\n" + i18n.t(lang, "chat.approval_needed", tool=item.get("tool", "ssh"), target=target)
         + f"\n\n{detail}\n\n" + i18n.t(lang, "chat.approval_reply")
+        + " " + i18n.t(lang, "chat.approval_reply_grant")
     )
 
 
@@ -459,7 +474,8 @@ async def chat_completions(request: Request):
         answer = decision_word(task)
         if answer is None:
             return _reply(body, paused, approval_prompt(paused, request_lang(request)).strip())
-        manager.decide(paused.id, answer, "" if answer else "denied in chat")
+        scope = "job_host" if grant_word(task) else "once"
+        manager.decide(paused.id, answer, "" if answer else "denied in chat", scope=scope)
         await asyncio.sleep(0)
         return await _respond(request, manager, body, paused, after=len(paused.events))
     try:

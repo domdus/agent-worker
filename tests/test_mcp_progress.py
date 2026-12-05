@@ -198,23 +198,24 @@ async def test_followed_call_denied_by_elicitation(settings, engine):
     assert data["status"] == "completed" and results[0][0] is False
 
 
-async def test_followed_call_without_elicitation_says_what_it_waits_for(settings, engine):
+async def test_followed_call_without_elicitation_ends_with_the_approval(settings, engine):
+    # 0.7.7: a client that cannot be asked gets the job status (input_required + the approval with its
+    # digest) and the call ends cleanly; the job keeps waiting and the approval stays answerable.
     manager = _manager(settings, engine, ssh_approval_hosts=("prod",), mcp_progress_interval=1)
     results: list = []
     engine.hook = _ssh_hook(manager, results)
     progress = _Progress()
     async with Client(build_mcp(manager), mode="legacy") as client:
-        call = asyncio.create_task(
-            client.call_tool("agent_run", {"task": "reboot prod"}, progress_callback=progress)
-        )
-        await _until(lambda: manager.jobs and _only(manager).status == st.INPUT_REQUIRED)
-        await asyncio.sleep(1.5)
-        assert not call.done()
+        first = (await asyncio.wait_for(client.call_tool(
+            "agent_run", {"task": "reboot prod"}, progress_callback=progress), 10)).structured_content
         job = _only(manager)
+        assert first["status"] == "input_required" and first["approval"]["command"] == "reboot"
+        assert first["approval"]["digest"] and "digest" in first["hint"] and "job_host" in first["hint"]
+        assert job.status == st.INPUT_REQUIRED
         assert any("approve" in m and "reboot" in m and "/approve" in m for m in progress.messages)
         # The existing approval path (POST /jobs/{id}/approve, agent_approve) answers it.
-        manager.decide(job.id, True)
-        data = (await asyncio.wait_for(call, 10)).structured_content
+        manager.decide(job.id, True, digest=first["approval"]["digest"])
+        data = (await client.call_tool("agent_job", {"job_id": job.id, "wait_seconds": 10})).structured_content
     assert data["status"] == "completed" and results == [(True, "")]
 
 

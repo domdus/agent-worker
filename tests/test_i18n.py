@@ -160,11 +160,13 @@ def test_approval_question_in_german():
 
 def test_elicitation_schema_is_localized_but_keeps_its_fields():
     schema = mcp_server._schema("nl")
-    assert set(schema["properties"]) == {"approve", "note"} and schema["required"] == ["approve"]
+    assert set(schema["properties"]) == {"approve", "grant", "note"} and schema["required"] == ["approve"]
+    assert schema["properties"]["grant"]["title"] == "Toestaan voor deze taak op deze host"
+    assert schema["properties"]["grant"]["default"] is False
     assert schema["properties"]["note"]["title"] == "Notitie"
     assert schema["properties"]["note"]["description"] == "Optionele notitie voor de agent"
     model = mcp_server._answer_model("ko").model_json_schema()
-    assert set(model["properties"]) == {"approve", "note"}
+    assert set(model["properties"]) == {"approve", "grant", "note"}
     assert model["properties"]["approve"]["title"] == "허용"
     assert mcp_server._schema()["properties"]["note"]["description"] == "Optional note for the agent"
     assert mcp_server._answer_model("en") is mcp_server.ApprovalAnswer
