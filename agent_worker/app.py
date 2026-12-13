@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hmac
 import json
 import logging
@@ -613,7 +614,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         return job.as_dict()
 
     @app.post("/internal/remote")
-    async def remote_call(body: RemoteCall) -> dict[str, Any]:
+    async def remote_call(body: RemoteCall, request: Request) -> dict[str, Any]:
         stdin: bytes | None = None
         if body.stdin_b64 is not None:
             try:
@@ -623,10 +624,20 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         digest = ssh_review.digest(body.tool, body.alias, body.hostname, body.user, body.command, stdin)
         if body.digest and body.digest != digest:
             return {"allow": False, "reason": "the call does not match its digest; refusing to run it"}
-        allow, reason = await manager.remote_call(
+        call = asyncio.ensure_future(manager.remote_call(
             body.workspace, body.tool, body.alias, body.hostname, body.user, body.command,
             stdin=stdin, complete=body.stdin_complete, digest=digest,
-        )
+        ))
+        # When the guard goes away (the agent stopped its ssh call), withdraw a pending approval instead of
+        # leaving it open in front of the agent's next call.
+        while not call.done():
+            await asyncio.wait({call}, timeout=1.0)
+            if not call.done() and await request.is_disconnected():
+                call.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await call
+                return {"allow": False, "reason": "the call went away", "digest": ""}
+        allow, reason = call.result()
         # The guard runs the call only when this digest equals its own: what was shown is what runs.
         return {"allow": allow, "reason": reason, "digest": digest if allow else ""}
 

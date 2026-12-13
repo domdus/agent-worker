@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.8 (2026-12-13)
+
+Fewer approvals for read-only inspection; replaced approvals are linked.
+
+### Added
+
+- Read-only: compound lines (`;`, `&&`, `||`, `|`, newlines) pass when every command does.
+- Read-only: `>/dev/null`, `2>/dev/null`, `&>/dev/null`, `2>&1`, `>&2` allowed; redirections to files still ask.
+- Read-only: `$(…)`/backticks allowed when the inner command is read-only (never as command name or option).
+- Read-only list: `dmidecode`, `nvidia-smi` (queries), `lvdisplay`/`vgdisplay`/`pvdisplay`, `find` (no `-delete`/`-exec`), `which`, `command -v`, `type`, `printf`, `crontab -l`, `xargs` with reading commands.
+- `replaces_digest`/`replaces_id` on an approval that follows a withdrawn one (job status, `agent_jobs`, events, elicitation `_meta`).
+- Elicitation `_meta["io.github.domdus/approval"]`: digest, approval id, `grant` → `job_host` mapping.
+- `agent_approve`: every parameter documented, `scope: job_host` explained.
+
+### Changed
+
+- A pending approval is withdrawn when its ssh call goes away (`approval_withdrawn` event).
+- Agent instructions: bundle read-only checks into one call and changes into one reviewed script.
+- `zfs`/`zpool`: only the subcommand is checked for changes (`zfs list -t snapshot` is read-only).
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.8` (or `:latest`). Recreating the container stops running jobs.
+
 ## 0.7.7 (2026-12-05)
 
 2026-07-28 MCP clients no longer abort on jobs with many approvals; opt-in job grants per host.
