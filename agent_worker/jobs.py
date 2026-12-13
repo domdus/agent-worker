@@ -62,6 +62,9 @@ class JobError(ValueError):
 SCOPE_ONCE = "once"
 SCOPE_JOB_HOST = "job_host"
 SCOPES = (SCOPE_ONCE, SCOPE_JOB_HOST)
+# A new approval for the same host and user this soon after one was withdrawn (its ssh call went away
+# unanswered) replaces it: approval.replaces_digest / replaces_id let clients update the card in place.
+REPLACE_WINDOW_SECONDS = 120.0
 
 
 def grant_key(alias: str, hostname: str, user: str) -> tuple[str, str, str]:
@@ -230,6 +233,8 @@ class Job:
     started_clock: float = field(default=0.0, repr=False)
     activity_clock: float = field(default=0.0, repr=False)
     approval_clock: float = field(default=0.0, repr=False)
+    # The last approval withdrawn unanswered (id, digest, tool, host, user, clock), for replaces_digest.
+    withdrawn_approval: dict[str, Any] | None = field(default=None, repr=False)
     # A cancel or a watchdog asks the running job to stop through this; the reason becomes the error.
     stop: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     stop_status: str = ""
@@ -1177,6 +1182,7 @@ class JobManager:
                 "command": _short(approval.get("command") or "", 200) or None,
                 "stdin": approval.get("stdin") or None,
                 "digest": approval.get("digest") or None,
+                "replaces_digest": approval.get("replaces_digest") or None,
                 "requested_at": approval.get("requested_at"),
             } if approval else None,
             "waiting_for": (job.waiting_for or None) if job.status == st.QUEUED else None,
@@ -1333,10 +1339,17 @@ class JobManager:
                 "digest": digest,
                 "requested_at": _now(),
             }
+            loop = asyncio.get_running_loop()
+            gone = job.withdrawn_approval
+            job.withdrawn_approval = None
+            if gone and loop.time() - gone["clock"] <= REPLACE_WINDOW_SECONDS and \
+                    (gone["tool"], gone["host"], gone["user"]) == (tool, alias, user):
+                # The agent dropped the previous call and asks for a slightly different one right away.
+                approval["replaces_id"] = gone["id"]
+                approval["replaces_digest"] = gone["digest"]
             # The whole question in English, for HTTP readers (GET /jobs/{id}, events).
             approval["review"] = ssh_review.describe(approval, job_id=job.id)
-            loop = asyncio.get_running_loop()
-            job.approval_future = loop.create_future()
+            future = job.approval_future = loop.create_future()
             job.pending_approval = approval
             job.approval_clock = loop.time()
             job.set_status(st.INPUT_REQUIRED)
@@ -1354,6 +1367,16 @@ class JobManager:
                 note = i18n.english(timed_out)
                 allow, scope = False, SCOPE_ONCE
                 self.request_stop(job, st.CANCELLED, timed_out)
+            except asyncio.CancelledError:
+                # The ssh call went away unanswered (the guard was stopped): the approval is withdrawn.
+                if not future.done() and not job.done:
+                    job.withdrawn_approval = {"id": approval["id"], "digest": digest, "tool": tool, "host": alias,
+                                              "user": user, "clock": loop.time()}
+                    await self._emit(job, {"type": "approval_withdrawn", "id": approval["id"], "digest": digest,
+                                           "host": alias, "text": f"Approval withdrawn: {label}"})
+                    logger.info("job %s: approval %s withdrawn (the call went away): %s", job.id, approval["id"],
+                                label)
+                raise
             finally:
                 job.approval_future = None
                 job.pending_approval = None

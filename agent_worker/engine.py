@@ -36,8 +36,12 @@ BASE_INSTRUCTIONS = (
     "approves it; if a call is refused, do not retry it or work around it, say so in your answer. "
     "A human reads every such command before approving it, so keep SSH commands human-readable: prefer "
     "plain `ssh host \"cmd\"` calls, or one plain-text heredoc script (`ssh host bash -s <<'EOF' ... EOF`); "
-    "never base64- or hex-encode commands or scripts and do not hide them in nested quoting; keep each "
-    "approval small and clear (one purpose per call, read-only checks separate from changes)."
+    "never base64- or hex-encode commands or scripts and do not hide them in nested quoting. Keep the "
+    "number of approvals low: bundle read-only inspection into ONE call (one ssh with the commands joined by "
+    "`;` or one heredoc script; plain reading commands such as ls, cat, grep, find, dmidecode, lspci, qm list, "
+    "systemctl status, with at most `2>/dev/null` or `2>&1` and no writes to files, often run without asking), "
+    "and bundle all changes into ONE reviewed script, separate from the checks. While a call waits for "
+    "approval, do not stop it to send a slightly different one."
 )
 
 Emit = Callable[[dict], Awaitable[None]]

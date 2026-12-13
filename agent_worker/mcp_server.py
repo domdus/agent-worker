@@ -77,6 +77,12 @@ class PendingApproval(_Open):
     user: str | None = None
     hostname: str | None = Field(default=None, description="The real host behind an ssh alias.")
     command: str | None = None
+    digest: str | None = Field(default=None, description="Binds an answer to exactly this command and stdin: "
+                               "pass it to agent_approve / POST /jobs/<id>/approve.")
+    replaces_digest: str | None = Field(
+        default=None, description="Set when this approval replaces one the job withdrew moments ago (the agent "
+        "dropped that call and asks for a slightly different command): update that card in place.")
+    replaces_id: str | None = Field(default=None, description="The id of the approval this one replaces.")
 
 
 class JobResult(_Open):
@@ -169,6 +175,29 @@ def _schema(lang: str = i18n.DEFAULT) -> dict[str, Any]:
 
 
 _SCHEMA = _schema()
+META_KEY = "io.github.domdus/approval"
+
+
+def _approval_meta(job: Job, approval: dict[str, Any]) -> dict[str, Any]:
+    """_meta of the elicitation (2026-07-28: of the InputRequiredResult): which approval it is, what it
+    replaces, and how the form field `grant` maps to a scope."""
+    meta = {
+        "job_id": job.id,
+        "approval_id": approval.get("id"),
+        "digest": approval.get("digest"),
+        "host": approval.get("host"),
+        "hostname": approval.get("hostname"),
+        "user": approval.get("user") or None,
+        # The form field `grant`: false = scope "once" (allow this command only, the default); true = scope
+        # "job_host" ("allow for this job on this host": further commands of this job to the same host and
+        # user run without asking, each still recorded; ends with the job). Same as agent_approve(scope=...)
+        # and POST /jobs/<id>/approve {"scope": ...}.
+        "grant": {"field": "grant", "false": "once", "true": "job_host"},
+    }
+    if approval.get("replaces_digest"):
+        meta["replaces_digest"] = approval["replaces_digest"]
+        meta["replaces_id"] = approval.get("replaces_id")
+    return {META_KEY: meta}
 
 
 def _approval_message(job: Job, approval: dict[str, Any], lang: str = i18n.DEFAULT) -> str:
@@ -184,6 +213,18 @@ def _approval_message(job: Job, approval: dict[str, Any], lang: str = i18n.DEFAU
         target=target,
         real=f" ({real})" if real and real != approval["host"] else "",
         detail=detail,
+    )
+
+
+async def _elicit(ctx: Context, message: str, lang: str, meta: dict[str, Any]) -> mtypes.ElicitResult:
+    """ctx.elicit with the approval's _meta (approval id, digest, replaces_digest, grant -> scope)."""
+    from mcp.shared.message import ServerMessageMetadata
+
+    return await ctx.request_context.session.send_request(
+        mtypes.ElicitRequest(params=mtypes.ElicitRequestFormParams(
+            message=message, requested_schema=_schema(lang), _meta=meta)),
+        mtypes.ElicitResult,
+        metadata=ServerMessageMetadata(related_request_id=ctx.request_id),
     )
 
 
@@ -397,7 +438,8 @@ def job_payload(
         out["approval"] = job.pending_approval
         out["hint"] = (
             "The agent is paused until a human approves this remote command (approval.review shows it, with "
-            "the script and approval.digest). Show it to the user and ask. Do not decide yourself. The user "
+            "the script and approval.digest; approval.replaces_digest when it replaces one withdrawn moments "
+            "ago). Show it to the user and ask. Do not decide yourself. The user "
             "answers with POST /jobs/{id}/approve on the worker ({\"approve\": true, \"digest\": ..., "
             "\"scope\": \"once\" or \"job_host\"})"
             + (" or you pass their answer to agent_approve (with digest and scope)" if approval_tool else "")
@@ -508,7 +550,7 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         lang = _lang(ctx)
         message = _approval_message(job, approval, lang)
         asking = asyncio.ensure_future(
-            asyncio.wait_for(ctx.elicit(message, _answer_model(lang)), settings.approval_timeout))
+            asyncio.wait_for(_elicit(ctx, message, lang, _approval_meta(job, approval)), settings.approval_timeout))
         try:
             while True:
                 done, _ = await asyncio.wait({asking}, timeout=float(settings.mcp_progress_interval))
@@ -537,13 +579,18 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
                 return False
             state = {"job": job.id, "approval": approval["id"], "rounds": chain.rounds + 1,
                      "asked": [*chain.asked, approval["id"]][-50:]}
+            key = f"approve-{approval['id']}"
+            meta = _approval_meta(job, approval)
+            # 2026-07-28 elicitation params carry no _meta on the wire: the result's _meta names the input request.
+            meta[META_KEY]["input_request"] = key
             return mtypes.InputRequiredResult(
                 input_requests={
-                    f"approve-{approval['id']}": mtypes.ElicitRequest(
+                    key: mtypes.ElicitRequest(
                         params=mtypes.ElicitRequestFormParams(message=message, requested_schema=_schema(lang))
                     )
                 },
                 request_state=_STATE + json.dumps(state),
+                _meta=meta,
             )
         except asyncio.CancelledError:
             asking.cancel()
@@ -810,7 +857,8 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
         description=(
             "List agent jobs: by default every queued, working or input_required job plus the last 20 that "
             "ended. Each row: job_id, workspace, engine, model, status and status_message, conversation_id, "
-            "times, runtime, last step, whether it waits for an approval (and for what) and, for a queued job, "
+            "times, runtime, last step, whether it waits for an approval (and for what: approval.digest, and "
+            "approval.replaces_digest when it replaces one withdrawn moments ago) and, for a queued job, "
             "which job blocks it. Use it to find a job_id you lost or to see why a workspace is busy. status "
             "filters (comma-separated, e.g. 'working,queued'; the old names running, needs_approval, succeeded "
             "work too); workspace and conversation_id filter by those."
@@ -873,12 +921,25 @@ def build_mcp(manager: JobManager, auth_status: Callable[[], dict[str, Any]] | N
                 "(refused if another one waits by then). scope: 'once' (default) allows this command only; "
                 "'job_host' only when the user explicitly chose 'allow for this job on this host': further "
                 "commands of this job on the same host and user then run without asking (each is still "
-                "recorded); never other hosts or other jobs, and it ends with the job."
+                "recorded); never other hosts or other jobs, and it ends with the job. In the elicitation form "
+                "the same choice is the boolean field `grant` (true = job_host)."
             )
         )
         async def agent_approve(
-            job_id: str, approve: bool, note: str = "", wait_seconds: int | None = None,
-            digest: str = "", scope: Literal["once", "job_host"] = "once", ctx: Context | None = None
+            job_id: Annotated[str, Field(description="The job waiting for approval (status input_required).")],
+            approve: Annotated[bool, Field(description="The user's decision: true allows, false denies.")],
+            note: Annotated[str, Field(description="Optional note for the agent (e.g. why it was denied).")] = "",
+            wait_seconds: Annotated[int | None, Field(
+                description="How long to wait for the job afterwards (default MCP_WAIT_SECONDS).")] = None,
+            digest: Annotated[str, Field(
+                description="approval.digest of the command the user saw; the answer is refused when another "
+                            "command waits by then.")] = "",
+            scope: Annotated[Literal["once", "job_host"], Field(
+                description="'once' (default): allow this command only. 'job_host': the user chose 'Allow for "
+                            "this job on this host': further commands of this job to the same host and user "
+                            "run without asking (each still recorded), never other hosts, users or jobs; ends "
+                            "with the job. Ignored when approve is false.")] = "once",
+            ctx: Context | None = None
         ) -> JobAnswer | mtypes.InputRequiredResult:
             # A 2026-07-28 retry of this call (after an InputRequiredResult for the job's next approval)
             # carries that answer; the decision in the arguments was applied by the first round already.

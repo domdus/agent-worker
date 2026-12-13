@@ -24,7 +24,7 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -677,7 +677,10 @@ DEFAULT_READONLY: tuple[str, ...] = (
     "blkid ...", "lsmod", "modinfo ...", "dmesg ...", "lsof ...", "lshw ...", "findmnt ...", "mount",
     "top -b -n1 ...", "top -bn1 ...", "top -b -n 1 ...", "top -n1 -b ...",
     "smartctl -a ...", "smartctl -i ...", "smartctl -H ...", "smartctl -x ...", "smartctl -A ...",
-    "smartctl --scan ...", "ethtool ...",
+    "smartctl --scan ...", "ethtool ...", "dmidecode ...", "lvdisplay ...", "vgdisplay ...", "pvdisplay ...",
+    "nvidia-smi ...", "find ...", "which ...", "command -v ...", "command -V ...", "type ...", "printf ...",
+    "basename ...", "dirname ...", "crontab -l", "crontab -l -u <arg>", "crontab -u <arg> -l", "pct list ...",
+    "xargs ...",
     "ip a", "ip addr", "ip -br a", "ip -br addr", "ip -br link", "ip -4 a", "ip -6 a", "ip a show ...",
     "ip addr show ...", "ip r", "ip route", "ip route show ...", "ip -6 route", "ip link", "ip link show ...",
     "ip neigh", "ip neigh show ...", "ip address", "ip address show ...", "ip -br address", "ip -s link ...",
@@ -697,8 +700,8 @@ DEFAULT_READONLY: tuple[str, ...] = (
 
 _NEVER_COMMANDS = frozenset({
     "tee", "dd", "rm", "mv", "cp", "ln", "chmod", "chown", "chgrp", "mkdir", "rmdir", "touch", "truncate",
-    "shred", "install", "xargs", "eval", "exec", "source", ".", "sudo", "su", "doas", "reboot", "shutdown",
-    "poweroff", "halt", "kill", "pkill", "killall", "crontab", "umount", "mkfs", "fdisk", "parted",
+    "shred", "install", "eval", "exec", "source", ".", "sudo", "su", "doas", "reboot", "shutdown",
+    "poweroff", "halt", "kill", "pkill", "killall", "umount", "mkfs", "fdisk", "parted",
     "wipefs", "perl", "python", "python3", "env", "nohup", "watch", "gawk", "mawk", "nawk", "setpci", "nice", "curl",
     "wget", "scp", "ssh", "rsync", "apt", "apt-get", "dpkg", "opkg", "yum", "dnf", "pip", "npm", "patch",
     "vi", "vim", "nano", "ed", "less", "more", "trap", "alias", "export", "unset", "read", "cd", "pushd",
@@ -731,6 +734,7 @@ _NEVER_WORDS = {
     "ha-manager": {"add", "remove", "set", "migrate", "relocate", "crm-command", "groupadd", "groupremove",
                    "groupset"},
     "lshw": {"-dump", "--dump", "-X"},
+    "find": {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"},
     "pihole": {"-g", "-up", "-r", "enable", "disable", "restartdns", "-a", "-b", "-w", "-wild", "--regex",
                "--white-regex", "--wild", "-l", "logging", "arpflush", "reloaddns", "updateGravity", "updatePihole",
                "uninstall", "checkout", "-d", "flush"},
@@ -760,6 +764,7 @@ _NEVER_LONG = {
     "ethtool": ("--change", "--features", "--offload", "--pause", "--coalesce", "--set", "--reset", "--flash",
                 "--negotiate", "--identify", "--test", "--config-n", "--cable-test", "--monitor", "--get-dump",
                 "--per-queue"),
+    "dmidecode": ("--dump-bin",),
 }
 _NEVER_SHORT = {"journalctl": "f", "ss": "K", "date": "s", "ping": "f", "sort": "o", "tail": "fF", "hostname": "bF",
                 "dmesg": "CcDEnwW", "blkid": "cgw", "findmnt": "p", "sensors": "s", "smartctl": "tsXoSC",
@@ -1004,8 +1009,47 @@ def _uniq_reason(argv: list[str]) -> str:
     return "uniq with an output file writes it" if len(operands) > 1 else ""
 
 
+_NVIDIA_FLAGS = {"-q", "--query", "-L", "--list-gpus", "-x", "--xml-format", "-u", "--unit"}
+_NVIDIA_VALUE = {"-i", "--id", "-d", "--display", "--query-gpu", "--query-compute-apps",
+                 "--query-supported-clocks", "--query-retired-pages", "--format"}
+
+
+def _nvidia_reason(argv: list[str]) -> str:
+    """nvidia-smi only as a query (no -l loops, -f files or settings)."""
+    args = argv[1:]
+    if args == ["topo", "-m"]:
+        return ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        opt = a.split("=", 1)[0]
+        if a in _NVIDIA_FLAGS:
+            i += 1
+        elif opt in _NVIDIA_VALUE and "=" in a:
+            i += 1
+        elif a in _NVIDIA_VALUE and i + 1 < len(args):
+            i += 2
+        else:
+            return f"nvidia-smi {a} is not allowed (only queries: -q, -L, --query-*, --format, -i, -d)"
+    return ""
+
+
+def _crontab_reason(argv: list[str]) -> str:
+    args = argv[1:]
+    if args == ["-l"]:
+        return ""
+    if len(args) == 3 and not args[1 if args[0] == "-u" else 2].startswith("-") and (
+            (args[0] == "-u" and args[2] == "-l") or (args[0] == "-l" and args[1] == "-u")):
+        return ""
+    return "crontab only lists (crontab -l [-u user])"
+
+
 def _special(argv: list[str]) -> str:
     name = argv[0]
+    if name == "nvidia-smi":
+        return _nvidia_reason(argv)
+    if name == "crontab":
+        return _crontab_reason(argv)
     if name == "awk":
         return _awk_reason(argv)
     if name == "sed":
@@ -1029,6 +1073,8 @@ def _never(argv: list[str]) -> str:
     head = argv
     if name in {"qm", "pct"} and "--" in argv:
         head = argv[: argv.index("--")]
+    elif name in {"zfs", "zpool"}:
+        head = argv[:2]  # the subcommand; later words are names and properties (`zfs list -t snapshot`)
     words = _NEVER_WORDS.get(name, set())
     bad = next((w for w in head[1:] if w in words), "")
     if bad:
@@ -1072,25 +1118,68 @@ class _Reject(Exception):
 class _Word:
     text: str
     glob: bool = False
+    sub: bool = False          # contains a command substitution (its output is not known here)
+    sub_unquoted: bool = False  # ... outside double quotes (word splitting and globbing apply)
+    sub_first: bool = False    # ... right at the start (the word could become an option)
 
 
-def lex(text: str) -> list[list[_Word]]:
+# A command substitution stands for this in the word (never a digit, never starts an option).
+SUB_MARK = "\ufffc"
+_REDIR_STOP = " \t\n;&|<>(){}"
+
+
+def _sub_end(text: str, i: int) -> int:
+    """Index just after the `)` closing the `$(` whose content starts at i; _Reject when unclear."""
+    depth, n = 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise _Reject("unterminated quote in a command substitution")
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    raise _Reject("unterminated command substitution")
+
+
+def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_Word]]:
     """Strict shell lexer for the allowlist: simple commands joined by | ; && || and newlines.
 
-    Raises _Reject on anything else: redirections, $ and backticks (outside single quotes), subshells,
-    braces, background &, !, heredocs, control characters."""
+    Allowed besides plain words: redirections that write nothing (`>/dev/null`, `2>/dev/null`, `>>/dev/null`,
+    `&>/dev/null`, `</dev/null`, `2>&1`, `>&2`), which are dropped from the words, and command substitutions
+    `$(...)` / backticks whose content sub_check accepts (it returns why not, or ""). Raises _Reject on
+    anything else: other redirections, variables, subshells, braces, background &, !, heredocs, control
+    characters."""
     segments: list[list[_Word]] = []
     cur: list[_Word] = []
     word: list[str] | None = None
     glob = False
+    quoted = False  # the current word has quotes or backslashes (so `2` in `'2'>x` is no fd number)
+    sub = sub_unquoted = sub_first = False
     pending_op = ""  # an operator that needs a command after it (|, &&, ||)
     i, n = 0, len(text)
 
     def end_word() -> None:
-        nonlocal word, glob
+        nonlocal word, glob, quoted, sub, sub_unquoted, sub_first
         if word is not None:
-            cur.append(_Word("".join(word), glob))
-        word, glob = None, False
+            cur.append(_Word("".join(word), glob, sub, sub_unquoted, sub_first))
+        word, glob, quoted, sub, sub_unquoted, sub_first = None, False, False, False, False, False
 
     def end_segment(op: str) -> None:
         nonlocal cur, pending_op
@@ -1101,6 +1190,65 @@ def lex(text: str) -> list[list[_Word]]:
             pending_op = op if op in {"|", "&&", "||"} else ""
         elif op in {"|", "&&", "||", ";"} or pending_op:
             raise _Reject(f"empty command around {op or pending_op!r}")
+
+    def substitution(j: int, in_quotes: bool) -> int:
+        """Check the substitution starting at j ($( or `); return the index after it."""
+        nonlocal word, sub, sub_unquoted, sub_first
+        if sub_check is None:
+            raise _Reject("command substitution")
+        if text[j] == "`":
+            k = text.find("`", j + 1)
+            if k < 0:
+                raise _Reject("unterminated backticks")
+            inner, after = text[j + 1 : k], k + 1
+            if "\\" in inner:
+                raise _Reject("backslash inside backticks")
+        else:
+            after = _sub_end(text, j + 2)
+            inner = text[j + 2 : after - 1]
+        if inner.startswith("("):
+            raise _Reject("arithmetic or subshell substitution")
+        why = sub_check(inner)
+        if why:
+            raise _Reject(f"command substitution that is not read-only: {why}")
+        if word is None or not word:
+            sub_first = sub_first or not word
+        word = word if word is not None else []
+        word.append(SUB_MARK)
+        sub = True
+        sub_unquoted = sub_unquoted or not in_quotes
+        return after
+
+    def redirection(j: int, fd: str) -> int:
+        """Accept a redirection that writes nothing; return the index after it."""
+        c = text[j]
+        if c == "<":
+            if text[j + 1 : j + 2] in {"<", ">"}:
+                raise _Reject("heredoc or <> redirection")
+            op = "<&" if text[j + 1 : j + 2] == "&" else "<"
+        elif text[j + 1 : j + 2] == ">":
+            op = ">>"
+        elif text[j + 1 : j + 2] == "&":
+            op = ">&"
+        elif text[j + 1 : j + 2] == "|":
+            op = ">|"
+        else:
+            op = ">"
+        j += len(op)
+        while j < n and text[j] in " \t":
+            j += 1
+        k = j
+        while k < n and text[k] not in _REDIR_STOP:
+            if text[k] in "'\"$`\\*?[":
+                raise _Reject("redirection target must be plain /dev/null")
+            k += 1
+        target = text[j:k]
+        if op in {">&", "<&"}:
+            if target not in {"1", "2"} or fd not in {"", "1", "2"}:
+                raise _Reject(f"redirection {fd}{op}{target}")
+        elif target != "/dev/null":
+            raise _Reject("redirection to a file (only /dev/null and 2>&1 are allowed)")
+        return k
 
     while i < n:
         c = text[i]
@@ -1124,6 +1272,7 @@ def lex(text: str) -> list[list[_Word]]:
                 continue
             word = word if word is not None else []
             word.append(text[i + 1])
+            quoted = True
             i += 2
         elif c == "'":
             j = text.find("'", i + 1)
@@ -1131,9 +1280,11 @@ def lex(text: str) -> list[list[_Word]]:
                 raise _Reject("unterminated quote")
             word = word if word is not None else []
             word.extend(text[i + 1 : j])
+            quoted = True
             i = j + 1
         elif c == '"':
             word = word if word is not None else []
+            quoted = True
             i += 1
             while True:
                 if i >= n:
@@ -1142,8 +1293,11 @@ def lex(text: str) -> list[list[_Word]]:
                 if ch == '"':
                     i += 1
                     break
-                if ch in "$`":
-                    raise _Reject("substitution or variable in double quotes")
+                if ch == "`" or (ch == "$" and text[i + 1 : i + 2] == "("):
+                    i = substitution(i, True)
+                    continue
+                if ch == "$":
+                    raise _Reject("variable in double quotes")
                 if ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
                     if text[i + 1] != "\n":
                         word.append(text[i + 1])
@@ -1151,8 +1305,10 @@ def lex(text: str) -> list[list[_Word]]:
                     continue
                 word.append(ch)
                 i += 1
-        elif c in "$`":
-            raise _Reject("command substitution or variable")
+        elif c == "`" or (c == "$" and text[i + 1 : i + 2] == "("):
+            i = substitution(i, False)
+        elif c == "$":
+            raise _Reject("variable")
         elif c == "|":
             if text[i + 1 : i + 2] == "&":
                 raise _Reject("|& redirection")
@@ -1160,6 +1316,20 @@ def lex(text: str) -> list[list[_Word]]:
             end_segment(op)
             i += len(op)
         elif c == "&":
+            if text[i + 1 : i + 2] == ">":
+                if word is not None:
+                    raise _Reject("redirection glued to a word")
+                j = i + 1
+                j += 2 if text[j + 1 : j + 2] == ">" else 1
+                while j < n and text[j] in " \t":
+                    j += 1
+                k = j
+                while k < n and text[k] not in _REDIR_STOP:
+                    k += 1
+                if text[j:k] != "/dev/null":
+                    raise _Reject("redirection to a file (only /dev/null and 2>&1 are allowed)")
+                i = k
+                continue
             if text[i + 1 : i + 2] != "&":
                 raise _Reject("background & or redirection")
             end_segment("&&")
@@ -1170,7 +1340,13 @@ def lex(text: str) -> list[list[_Word]]:
             end_segment(";")
             i += 1
         elif c in "<>":
-            raise _Reject("redirection")
+            fd = ""
+            if word is not None:
+                fd = "".join(word)
+                if quoted or sub or fd not in {"0", "1", "2"}:
+                    raise _Reject("redirection glued to a word")
+                word, glob = None, False
+            i = redirection(i, fd)
         elif c in "(){}":
             raise _Reject("subshell, group or brace expansion")
         elif c == "!":
@@ -1232,6 +1408,8 @@ def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int
         if all(re.fullmatch(r"[-+][euxo]+|pipefail|errexit|nounset|xtrace", a) for a in argv[1:]):
             return ""
         return "set with values"
+    if name == "xargs":
+        return _xargs_reason(argv, rules, depth)
     why = _never(argv)
     if why:
         return why
@@ -1240,18 +1418,56 @@ def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int
     return f"not on the read-only list: {' '.join(argv)[:120]}"
 
 
+# Commands for which any extra argument is harmless (no option writes, runs or loops): they may take
+# arguments from a command substitution or from xargs.
+_ANY_ARGS = frozenset({"echo", "printf", "cat", "ls", "stat", "head", "grep", "egrep", "fgrep", "wc", "readlink",
+                       "realpath", "md5sum", "sha256sum", "du", "df", "which", "basename", "dirname", "true"})
+_XARGS_FLAGS = {"-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose"}
+
+
+def _xargs_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int) -> str:
+    """xargs only with -0/-r/-t/-n N/-L N and a command that takes any arguments safely."""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in _XARGS_FLAGS:
+            i += 1
+        elif a in {"-n", "-L"} and i + 1 < len(argv) and argv[i + 1].isdigit():
+            i += 2
+        elif re.fullmatch(r"-[nL]\d+|--max-args=\d+|--max-lines=\d+", a):
+            i += 1
+        elif a.startswith("-"):
+            return f"xargs {a} is not allowed"
+        else:
+            break
+    inner = argv[i:]
+    if not inner or inner[0] not in _ANY_ARGS:
+        return "xargs only with a reading command like cat, ls, grep, stat, wc, head"
+    return _argv_reason(inner, rules, depth + 1)
+
+
 def script_reason(text: str, rules: tuple[tuple[str, ...], ...], depth: int = 0) -> str:
     """Why the shell text is not read-only by rules, or "" when every command in it is."""
+    if depth > 4:
+        return "nested too deep"
     try:
-        segments = lex(text)
+        segments = lex(text, lambda inner: script_reason(inner, rules, depth + 1))
     except _Reject as exc:
         return str(exc)
     if not segments:
         return "empty"
     for seg in segments:
-        for word in seg:
+        for pos, word in enumerate(seg):
             if word.glob and (word.text.startswith("-") or not word.text.startswith(("/", "./", "~/"))):
                 return f"glob {word.text!r} must be an absolute or ./ path"
+            if word.sub:
+                # The output is not known here: never the command name; elsewhere only where any argument
+                # is harmless, or quoted after a fixed start that is not an option (/lib/modules/"$(uname -r)").
+                if pos == 0:
+                    return "a command substitution as the command name"
+                if seg[0].text not in _ANY_ARGS and (
+                        word.sub_unquoted or word.sub_first or word.text.startswith("-")):
+                    return f"{seg[0].text}: the output of a command substitution could become an option"
         why = _argv_reason([w.text for w in seg], rules, depth)
         if why:
             return why
