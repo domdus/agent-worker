@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.9 (2026-12-14)
+
+Read-only diagnostics on routers and Proxmox guests no longer ask; when a call asks, the approval says why.
+
+### Added
+
+- `readonly_reason` on an approval (job status, `agent_job`, `agent_jobs`, elicitation `_meta`): the first command that is not read-only and why.
+- Read-only: `for NAME in WORDS; do …; done` and `case … esac` in scripts; loop variables and `$?`; a `$` before `)`/space is a plain character.
+- Read-only: `iptables`/`ip6tables` listings (`-L`/`-S`, `-nvL`, `-t <table>`), `iptables-save`, `nft list`, `arp -n`, `conntrack -L`, `nc -z` probes, `ping -c/-w`, `traceroute`, `tracepath`, `pgrep`, `pidof`.
+- Read-only: `zcat`/`xzcat`/`bzcat`/`zgrep`/`xzgrep`, `logread`, `headscale … list`, `tailscale status|ip|netcheck`, Synology `synoservicectl --status`, `synopkg status|list`.
+- Read-only: `qm guest exec` options (`--timeout`, `--synchronous`, `--pass-stdin`), `pct exec <id> cmd` without `--`, `timeout -s`, `busybox <applet>`.
+
+### Changed
+
+- Wrapper reasons name the inner command (`rm is never read-only … (inside pct exec 105 --)`).
+- `sh -c`, `awk`, `sed` with a command substitution in their script or program always ask (its text is not known).
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.9` (or `:latest`). Recreating the container stops running jobs.
+
 ## 0.7.8 (2026-12-13)
 
 Fewer approvals for read-only inspection; replaced approvals are linked.

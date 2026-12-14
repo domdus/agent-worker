@@ -83,6 +83,10 @@ class PendingApproval(_Open):
         default=None, description="Set when this approval replaces one the job withdrew moments ago (the agent "
         "dropped that call and asks for a slightly different command): update that card in place.")
     replaces_id: str | None = Field(default=None, description="The id of the approval this one replaces.")
+    readonly_reason: str | None = Field(
+        default=None, description="Why this call was not auto-approved as read-only: the first command that is "
+        "not read-only and why, e.g. \"iptables -A is not a listing option … [in: iptables -t nat -A …]\" or "
+        "\"redirection to a file … [in: ls > /tmp/x]\". Show it on the approval card.")
 
 
 class JobResult(_Open):
@@ -197,6 +201,8 @@ def _approval_meta(job: Job, approval: dict[str, Any]) -> dict[str, Any]:
     if approval.get("replaces_digest"):
         meta["replaces_digest"] = approval["replaces_digest"]
         meta["replaces_id"] = approval.get("replaces_id")
+    if approval.get("readonly_reason"):
+        meta["readonly_reason"] = approval["readonly_reason"]
     return {META_KEY: meta}
 
 
