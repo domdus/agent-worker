@@ -1183,6 +1183,7 @@ class JobManager:
                 "stdin": approval.get("stdin") or None,
                 "digest": approval.get("digest") or None,
                 "replaces_digest": approval.get("replaces_digest") or None,
+                "readonly_reason": approval.get("readonly_reason") or None,
                 "requested_at": approval.get("requested_at"),
             } if approval else None,
             "waiting_for": (job.waiting_for or None) if job.status == st.QUEUED else None,
@@ -1279,11 +1280,17 @@ class JobManager:
         digest = digest or ssh_review.digest(tool, raw[0], raw[1], user, command, stdin)
         needs = self.settings.needs_approval(alias, hostname)
         readonly = ""
+        # Why the call was not auto-approved as read-only (the first command that is not, and why), for the card.
+        readonly_why = ""
         if needs and tool == "ssh":
             rules = self.settings.readonly_rules(alias, hostname)
-            if rules and not ssh_review.readonly_reason(command, stdin, complete, rules):
+            readonly_why = ssh_review.readonly_reason(command, stdin, complete, rules) if rules else \
+                "read-only auto-approval is off for this host"
+            if not readonly_why:
                 readonly = "read-only"
                 needs = False
+        elif needs:
+            readonly_why = f"{tool} transfers are never auto-approved as read-only"
         job = self.active_job(workspace)
         if job is None:
             logger.warning("remote call outside a job workspace=%r %s%s", workspace, label,
@@ -1337,6 +1344,7 @@ class JobManager:
                 "command": command,
                 **seen,
                 "digest": digest,
+                "readonly_reason": readonly_why or None,
                 "requested_at": _now(),
             }
             loop = asyncio.get_running_loop()

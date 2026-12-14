@@ -22,7 +22,7 @@ import json
 import logging
 import re
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Callable, Iterable
 
@@ -696,6 +696,22 @@ DEFAULT_READONLY: tuple[str, ...] = (
     # DNS and network checks
     "pihole -q ...", "pihole status", "pihole -v", "uci show ...", "uci get ...",
     "nslookup <arg> ...", "dig ...", "host <arg> ...", "ping -c <id> ...",
+    # 0.7.9: firewall and network listings, probes (each checked by its own option parser below)
+    "ip ...", "iptables ...", "ip6tables ...", "iptables-legacy ...", "ip6tables-legacy ...", "iptables-nft ...",
+    "ip6tables-nft ...", "iptables-save ...", "ip6tables-save ...", "nft ...", "arp ...", "conntrack ...",
+    "ping ...", "ping6 ...", "nc ...", "netcat ...", "traceroute ...", "traceroute6 ...", "tracepath ...",
+    "tracepath6 ...", "pgrep ...", "pidof ...",
+    # logs, also compressed
+    "zcat ...", "xzcat ...", "bzcat ...", "zgrep ...", "zegrep ...", "zfgrep ...", "xzgrep ...", "bzgrep ...",
+    "logread ...",
+    # nested commands: qm guest exec / pct exec options, timeout variants
+    "timeout -s <arg> <dur> <cmd>", "timeout --preserve-status <dur> <cmd>", "timeout -k <dur> -s <arg> <dur> <cmd>",
+    # Tailscale / Headscale (read subcommands only, see _headscale_reason / _tailscale_reason)
+    "headscale ...", "tailscale ...",
+    # Synology DSM/SRM
+    "synoservicectl --status <arg>", "synoservicectl --is-enabled <arg>", "synoservicectl --is-enable <arg>",
+    "synoservicectl --list", "synoservice --status ...", "synopkg status <arg>", "synopkg list ...",
+    "synopkg version <arg>", "synopkg is_onoff <arg>",
 )
 
 _NEVER_COMMANDS = frozenset({
@@ -1044,8 +1060,256 @@ def _crontab_reason(argv: list[str]) -> str:
     return "crontab only lists (crontab -l [-u user])"
 
 
+_IPT_TABLES = {"filter", "nat", "mangle", "raw", "security"}
+
+
+def _iptables_reason(argv: list[str]) -> str:
+    """iptables/ip6tables only listing: -L/-S with -n -v -x --line-numbers -w, -t <table>, a chain name."""
+    name, args, listing, i = argv[0], argv[1:], False, 0
+    if name.endswith("-save"):
+        while i < len(args):
+            a = args[i]
+            if a in {"-t", "--table"} and i + 1 < len(args) and args[i + 1] in _IPT_TABLES:
+                i += 2
+            elif a.startswith("--table=") and a.split("=", 1)[1] in _IPT_TABLES:
+                i += 1
+            elif a in {"-c", "--counters"}:
+                i += 1
+            else:
+                return f"{name} {a} is not allowed (only -t <table> and -c)"
+        return ""
+    while i < len(args):
+        a = args[i]
+        if a in {"-t", "--table"}:
+            if i + 1 >= len(args) or args[i + 1] not in _IPT_TABLES:
+                return f"{name} -t needs a table name"
+            i += 2
+        elif a.startswith("--table="):
+            if a.split("=", 1)[1] not in _IPT_TABLES:
+                return f"{name} {a}: unknown table"
+            i += 1
+        elif a in {"--list", "--list-rules"}:
+            listing = True
+            i += 1
+        elif a in {"--numeric", "--verbose", "--exact", "--line-numbers"}:
+            i += 1
+        elif a in {"-w", "--wait", "-W", "--wait-interval"}:
+            i += 2 if i + 1 < len(args) and args[i + 1].isdigit() else 1
+        elif re.fullmatch(r"-[nvxLS]+", a):
+            listing = listing or bool(set(a) & set("LS"))
+            i += 1
+        elif not a.startswith("-") and listing and re.fullmatch(r"[A-Za-z0-9_.:-]+", a):
+            i += 1  # the chain to list
+        else:
+            return f"{name} {a} is not a listing option (only -L/-S, -n, -v, -x, --line-numbers, -t <table>)"
+    return "" if listing else f"{name} without -L or -S changes or does nothing read-only"
+
+
+_NFT_FLAGS = {"-a", "--handle", "-n", "--numeric", "-nn", "-nnn", "-s", "--stateless", "-j", "--json", "-t",
+              "--terse", "-y", "--numeric-priority", "-p", "--numeric-protocol", "-T", "--numeric-time", "-N",
+              "--reversedns", "-S", "--service"}
+
+
+def _nft_reason(argv: list[str]) -> str:
+    """nft only `list …` with display flags (no -f files, no other commands)."""
+    args, i = argv[1:], 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] not in _NFT_FLAGS:
+            return f"nft {args[i]} is not allowed (only display flags before `list`)"
+        i += 1
+    rest = args[i:]
+    if not rest or rest[0] != "list":
+        return "nft only lists (nft list …)"
+    for a in rest[1:]:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", a):
+            return f"nft list: argument {a!r} is not a plain name"
+    return ""
+
+
+_IP_OBJECTS = {"a", "ad", "add", "addr", "addre", "addres", "address", "l", "li", "lin", "link", "r", "ro", "rou",
+               "rout", "route", "n", "ne", "nei", "neig", "neigh", "neighbor", "neighbour", "ru", "rul", "rule",
+               "maddr", "maddress", "tunnel", "tun", "netconf", "ntable", "addrlabel", "mroute", "token", "nexthop",
+               "nh", "stats", "vrf"}
+_IP_VERBS = {"show", "sh", "list", "ls", "lst", "get"}
+_IP_FLAGS = {"-4", "-6", "-0", "-s", "-stats", "-statistics", "-d", "-details", "-j", "-json", "-p", "-pretty",
+             "-br", "-brief", "-o", "-oneline", "-c", "-color", "-h", "-human", "-human-readable", "-r", "-resolve",
+             "-t", "-timestamp", "-ts", "-tshort", "-iec", "-a", "-all", "-N", "-Numeric"}
+
+
+def _ip_reason(argv: list[str]) -> str:
+    """ip only shows: [display flags] <object> [show|list|get] … (the never-words list catches add/del/flush)."""
+    args, i = argv[1:], 0
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i].split("=", 1)[0]
+        if a in _IP_FLAGS or re.fullmatch(r"-[46sdjpoc]+", a) or a.startswith("-color"):
+            i += 1
+            continue
+        if a in {"-f", "-family"} and i + 1 < len(args):
+            i += 2
+            continue
+        return f"ip {args[i]} is not allowed (no -batch, -netns, -force)"
+    if i >= len(args):
+        return "ip without an object"
+    if args[i] not in _IP_OBJECTS or args[i] in {"add"}:
+        return f"ip {args[i]} is not a listing"
+    verb = args[i + 1] if i + 1 < len(args) else ""
+    if verb and not verb.startswith("-") and verb not in _IP_VERBS and verb != "dev" and not \
+            re.fullmatch(r"[0-9a-fA-F.:/]+|default|all|to|from|table|via|proto|scope|up|nud|vrf", verb):
+        if verb not in {"help"}:
+            return f"ip {args[i]} {verb} is not a listing"
+    return ""
+
+
+def _arp_reason(argv: list[str]) -> str:
+    args, i = argv[1:], 0
+    while i < len(args):
+        a = args[i]
+        if a in {"-i", "--device", "-H", "--hw-type", "-t"} and i + 1 < len(args):
+            i += 2
+        elif a in {"--numeric", "--verbose", "--all"} or re.fullmatch(r"-[nave]+", a):
+            i += 1
+        elif not a.startswith("-") and re.fullmatch(r"[A-Za-z0-9_.:-]+", a):
+            i += 1
+        else:
+            return f"arp {a} is not allowed (only -n -a -v -e -i; no -s/-d/-f)"
+    return ""
+
+
+_CONNTRACK_READ = {"-L", "--dump", "-S", "--stats", "-C", "--count", "-G", "--get"}
+_CONNTRACK_ACT = {"-D", "--delete", "-I", "--create", "-U", "--update", "-F", "--flush", "-E", "--event", "-R",
+                  "--load-file", "-A", "--add", "-i", "--id"}
+
+
+def _conntrack_reason(argv: list[str]) -> str:
+    args = argv[1:]
+    if not args or args[0] not in _CONNTRACK_READ:
+        return "conntrack only reads (-L, -S, -C, -G first)"
+    bad = next((a for a in args[1:] if a in _CONNTRACK_ACT or a.split("=", 1)[0] in _CONNTRACK_ACT
+                or a in _CONNTRACK_READ), "")
+    return f"conntrack {bad} is not read-only" if bad else ""
+
+
+def _ping_reason(argv: list[str]) -> str:
+    """ping only with a count or deadline (-c N / -w N), never -f flood or -l preload."""
+    args, i, bounded = argv[1:], 0, False
+    values = "cwWiIlmMpQsStTF"
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            return f"{argv[0]} {a} is not allowed"
+        if a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                c = a[j]
+                if c in "fl":
+                    return f"{argv[0]} -{c} (flood/preload) is not allowed"
+                if c in values:
+                    value = a[j + 1 :]
+                    if not value:
+                        i += 1
+                        value = args[i] if i < len(args) else ""
+                    if c in "cw" and value.isdigit() and 0 < int(value) <= 1000:
+                        bounded = True
+                    break
+                j += 1
+        i += 1
+    return "" if bounded else f"{argv[0]} needs -c <count> or -w <deadline>"
+
+
+def _nc_reason(argv: list[str]) -> str:
+    """nc only as a port probe: -z required; -v -n -u -4 -6 -w N allowed; no -l, -e, -c, -k, -p …"""
+    args, i, probe, operands = argv[1:], 0, False, 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            return f"{argv[0]} {a} is not allowed"
+        if a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                c = a[j]
+                if c == "w":
+                    value = a[j + 1 :]
+                    if not value:
+                        i += 1
+                        value = args[i] if i < len(args) else ""
+                    if not value.isdigit():
+                        return f"{argv[0]} -w needs seconds"
+                    break
+                if c not in "zvnu46":
+                    return f"{argv[0]} -{c} is not allowed (only a -z port probe)"
+                probe = probe or c == "z"
+                j += 1
+        elif re.fullmatch(r"[A-Za-z0-9_.:-]+", a):
+            operands += 1
+        else:
+            return f"{argv[0]}: {a!r} is not a host or port"
+        i += 1
+    if not probe:
+        return f"{argv[0]} only as a port probe (-z)"
+    return "" if 1 <= operands <= 3 else f"{argv[0]} -z needs a host and port"
+
+
+def _logread_reason(argv: list[str]) -> str:
+    args, i = argv[1:], 0
+    while i < len(args):
+        a = args[i]
+        if a in {"-l", "-e"} and i + 1 < len(args):
+            i += 2
+        elif a == "-t":
+            i += 1
+        else:
+            return f"logread {a} is not allowed (only -l N, -e PATTERN, -t)"
+    return ""
+
+
+_HEADSCALE_READ = {
+    "nodes": {"list", "ls"}, "node": {"list", "ls"}, "machines": {"list", "ls"}, "machine": {"list", "ls"},
+    "routes": {"list", "ls"}, "route": {"list", "ls"}, "users": {"list", "ls"}, "user": {"list", "ls"},
+    "namespaces": {"list", "ls"}, "namespace": {"list", "ls"}, "preauthkeys": {"list", "ls"},
+    "preauthkey": {"list", "ls"}, "apikeys": {"list", "ls"}, "apikey": {"list", "ls"}, "policy": {"get"},
+}
+_HEADSCALE_VALUE = {"-o", "--output", "-c", "--config", "-u", "--user", "-n", "--namespace", "-i", "--identifier"}
+
+
+def _headscale_reason(argv: list[str]) -> str:
+    """headscale only list/get subcommands (and version)."""
+    words, i, args = [], 0, argv[1:]
+    while i < len(args):
+        a = args[i]
+        if a in _HEADSCALE_VALUE:
+            i += 2
+            continue
+        if not a.startswith("-"):
+            words.append(a)
+        i += 1
+    if words[:1] == ["version"] and len(words) == 1:
+        return ""
+    if len(words) >= 2 and words[1] in _HEADSCALE_READ.get(words[0], set()):
+        return "" if len(words) == 2 else f"headscale {words[0]} {words[1]}: unexpected argument {words[2]!r}"
+    return f"headscale {' '.join(words[:2])} is not a read subcommand (only … list, policy get, version)"
+
+
+def _tailscale_reason(argv: list[str]) -> str:
+    args = [a for a in argv[1:] if not a.startswith("--socket")]
+    if not args or args[0] not in {"status", "ip", "netcheck", "version", "whois"}:
+        return "tailscale only status, ip, netcheck, version, whois"
+    bad = next((a for a in args[1:] if a.split("=", 1)[0] in {"--web", "--listen", "--browser"}), "")
+    return f"tailscale {bad} starts a server" if bad else ""
+
+
+_SPECIAL_BY_NAME: dict[str, Callable[[list[str]], str]] = {
+    "ip": _ip_reason, "nft": _nft_reason, "arp": _arp_reason, "conntrack": _conntrack_reason,
+    "ping": _ping_reason, "ping6": _ping_reason, "nc": _nc_reason, "netcat": _nc_reason,
+    "logread": _logread_reason, "headscale": _headscale_reason, "tailscale": _tailscale_reason,
+    **{n: _iptables_reason for n in ("iptables", "ip6tables", "iptables-legacy", "ip6tables-legacy",
+                                     "iptables-nft", "ip6tables-nft", "iptables-save", "ip6tables-save")},
+}
+
+
 def _special(argv: list[str]) -> str:
     name = argv[0]
+    if name in _SPECIAL_BY_NAME:
+        return _SPECIAL_BY_NAME[name](argv)
     if name == "nvidia-smi":
         return _nvidia_reason(argv)
     if name == "crontab":
@@ -1121,10 +1385,16 @@ class _Word:
     sub: bool = False          # contains a command substitution (its output is not known here)
     sub_unquoted: bool = False  # ... outside double quotes (word splitting and globbing apply)
     sub_first: bool = False    # ... right at the start (the word could become an option)
+    quoted: bool = False       # has quotes, backslashes or expansions (so it is no reserved word like `for`)
+    op: bool = False           # an operator token: `)` after a case pattern, or `;;`
+    vars: tuple[tuple[str, bool], ...] = ()  # ($name, inside double quotes) used in the word
 
 
 # A command substitution stands for this in the word (never a digit, never starts an option).
 SUB_MARK = "\ufffc"
+# A variable reference `$name` stands for VAR_OPEN + name + VAR_CLOSE until the loop it belongs to is known.
+VAR_OPEN, VAR_CLOSE = "\ufff0", "\ufff1"
+_VAR_REF = re.compile(VAR_OPEN + r"([^" + VAR_CLOSE + r"]*)" + VAR_CLOSE)
 _REDIR_STOP = " \t\n;&|<>(){}"
 
 
@@ -1163,23 +1433,77 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
 
     Allowed besides plain words: redirections that write nothing (`>/dev/null`, `2>/dev/null`, `>>/dev/null`,
     `&>/dev/null`, `</dev/null`, `2>&1`, `>&2`), which are dropped from the words, and command substitutions
-    `$(...)` / backticks whose content sub_check accepts (it returns why not, or ""). Raises _Reject on
-    anything else: other redirections, variables, subshells, braces, background &, !, heredocs, control
-    characters."""
+    `$(...)` / backticks whose content sub_check accepts (it returns why not, or ""), and variable references
+    `$name`, `${name}`, `$?` (kept as markers; script_reason allows only loop variables and `$?`). `)` and
+    `;;` become operator words for case branches. Raises _Reject on anything else: other redirections, other
+    parameter expansions, subshells, braces, background &, !, heredocs, control characters."""
+    try:
+        return _lex(text, sub_check)
+    except _Reject as exc:
+        msg = str(exc)
+        if "[in: " in msg:
+            raise
+        where = getattr(exc, "pos", None)
+        if where is None:
+            raise
+        start = text.rfind("\n", 0, where) + 1
+        end = text.find("\n", where)
+        line = text[start : end if end >= 0 else len(text)].strip()
+        raise _Reject(f"{msg} [in: {_clip_reason(line)}]") from None
+
+
+def _clip_reason(text: str, limit: int = 160) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _lex(text: str, sub_check: Callable[[str], str] | None) -> list[list[_Word]]:
     segments: list[list[_Word]] = []
     cur: list[_Word] = []
     word: list[str] | None = None
     glob = False
     quoted = False  # the current word has quotes or backslashes (so `2` in `'2'>x` is no fd number)
     sub = sub_unquoted = sub_first = False
+    wvars: list[tuple[str, bool]] = []
     pending_op = ""  # an operator that needs a command after it (|, &&, ||)
     i, n = 0, len(text)
 
+    def fail(msg: str) -> _Reject:
+        exc = _Reject(msg)
+        exc.pos = i  # type: ignore[attr-defined]
+        return exc
+
     def end_word() -> None:
-        nonlocal word, glob, quoted, sub, sub_unquoted, sub_first
+        nonlocal word, glob, quoted, sub, sub_unquoted, sub_first, wvars
         if word is not None:
-            cur.append(_Word("".join(word), glob, sub, sub_unquoted, sub_first))
-        word, glob, quoted, sub, sub_unquoted, sub_first = None, False, False, False, False, False
+            cur.append(_Word("".join(word), glob, sub, sub_unquoted, sub_first, quoted or sub or bool(wvars),
+                             vars=tuple(wvars)))
+        word, glob, quoted, sub, sub_unquoted, sub_first, wvars = None, False, False, False, False, False, []
+
+    def dollar(j: int, in_quotes: bool) -> int:
+        """A `$` at j that is not `$(`: a variable reference (as a marker), a literal `$`, or _Reject."""
+        nonlocal word, quoted
+        nxt = text[j + 1 : j + 2]
+        word = word if word is not None else []
+        if nxt == "?":
+            name, after = "?", j + 2
+        elif nxt == "{":
+            m = re.match(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", text[j + 1 :])
+            if not m:
+                raise fail("parameter expansion ${...}")
+            name, after = m.group(1), j + 1 + m.end()
+        elif re.match(r"[A-Za-z_]", nxt):
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[j + 1 :])
+            name, after = m.group(0), j + 1 + m.end()
+        elif nxt and (nxt in "$!#@*-[" or nxt.isdigit() or (not in_quotes and nxt in "'\"")):
+            raise fail(f"special parameter or quoting ${nxt}")
+        else:
+            word.append("$")  # `$` before a space, `)`, `|`, ... is a plain dollar sign
+            return j + 1
+        word.append(VAR_OPEN + name + VAR_CLOSE)
+        wvars.append((name, in_quotes))
+        quoted = True
+        return after
 
     def end_segment(op: str) -> None:
         nonlocal cur, pending_op
@@ -1189,28 +1513,28 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
             cur = []
             pending_op = op if op in {"|", "&&", "||"} else ""
         elif op in {"|", "&&", "||", ";"} or pending_op:
-            raise _Reject(f"empty command around {op or pending_op!r}")
+            raise fail(f"empty command around {op or pending_op!r}")
 
     def substitution(j: int, in_quotes: bool) -> int:
         """Check the substitution starting at j ($( or `); return the index after it."""
         nonlocal word, sub, sub_unquoted, sub_first
         if sub_check is None:
-            raise _Reject("command substitution")
+            raise fail("command substitution")
         if text[j] == "`":
             k = text.find("`", j + 1)
             if k < 0:
-                raise _Reject("unterminated backticks")
+                raise fail("unterminated backticks")
             inner, after = text[j + 1 : k], k + 1
             if "\\" in inner:
-                raise _Reject("backslash inside backticks")
+                raise fail("backslash inside backticks")
         else:
             after = _sub_end(text, j + 2)
             inner = text[j + 2 : after - 1]
         if inner.startswith("("):
-            raise _Reject("arithmetic or subshell substitution")
+            raise fail("arithmetic or subshell substitution")
         why = sub_check(inner)
         if why:
-            raise _Reject(f"command substitution that is not read-only: {why}")
+            raise fail(f"command substitution that is not read-only: {why}")
         if word is None or not word:
             sub_first = sub_first or not word
         word = word if word is not None else []
@@ -1224,7 +1548,7 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
         c = text[j]
         if c == "<":
             if text[j + 1 : j + 2] in {"<", ">"}:
-                raise _Reject("heredoc or <> redirection")
+                raise fail("heredoc or <> redirection")
             op = "<&" if text[j + 1 : j + 2] == "&" else "<"
         elif text[j + 1 : j + 2] == ">":
             op = ">>"
@@ -1240,14 +1564,14 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
         k = j
         while k < n and text[k] not in _REDIR_STOP:
             if text[k] in "'\"$`\\*?[":
-                raise _Reject("redirection target must be plain /dev/null")
+                raise fail("redirection target must be plain /dev/null")
             k += 1
         target = text[j:k]
         if op in {">&", "<&"}:
             if target not in {"1", "2"} or fd not in {"", "1", "2"}:
-                raise _Reject(f"redirection {fd}{op}{target}")
+                raise fail(f"redirection {fd}{op}{target}")
         elif target != "/dev/null":
-            raise _Reject("redirection to a file (only /dev/null and 2>&1 are allowed)")
+            raise fail("redirection to a file (only /dev/null and 2>&1 are allowed)")
         return k
 
     while i < n:
@@ -1266,7 +1590,7 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
                 i += 1
         elif c == "\\":
             if i + 1 >= n:
-                raise _Reject("trailing backslash")
+                raise fail("trailing backslash")
             if text[i + 1] == "\n":
                 i += 2
                 continue
@@ -1277,7 +1601,7 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
         elif c == "'":
             j = text.find("'", i + 1)
             if j < 0:
-                raise _Reject("unterminated quote")
+                raise fail("unterminated quote")
             word = word if word is not None else []
             word.extend(text[i + 1 : j])
             quoted = True
@@ -1288,7 +1612,7 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
             i += 1
             while True:
                 if i >= n:
-                    raise _Reject("unterminated quote")
+                    raise fail("unterminated quote")
                 ch = text[i]
                 if ch == '"':
                     i += 1
@@ -1297,7 +1621,8 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
                     i = substitution(i, True)
                     continue
                 if ch == "$":
-                    raise _Reject("variable in double quotes")
+                    i = dollar(i, True)
+                    continue
                 if ch == "\\" and i + 1 < n and text[i + 1] in '$`"\\\n':
                     if text[i + 1] != "\n":
                         word.append(text[i + 1])
@@ -1308,17 +1633,17 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
         elif c == "`" or (c == "$" and text[i + 1 : i + 2] == "("):
             i = substitution(i, False)
         elif c == "$":
-            raise _Reject("variable")
+            i = dollar(i, False)
         elif c == "|":
             if text[i + 1 : i + 2] == "&":
-                raise _Reject("|& redirection")
+                raise fail("|& redirection")
             op = "||" if text[i + 1 : i + 2] == "|" else "|"
             end_segment(op)
             i += len(op)
         elif c == "&":
             if text[i + 1 : i + 2] == ">":
                 if word is not None:
-                    raise _Reject("redirection glued to a word")
+                    raise fail("redirection glued to a word")
                 j = i + 1
                 j += 2 if text[j + 1 : j + 2] == ">" else 1
                 while j < n and text[j] in " \t":
@@ -1327,16 +1652,26 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
                 while k < n and text[k] not in _REDIR_STOP:
                     k += 1
                 if text[j:k] != "/dev/null":
-                    raise _Reject("redirection to a file (only /dev/null and 2>&1 are allowed)")
+                    raise fail("redirection to a file (only /dev/null and 2>&1 are allowed)")
                 i = k
                 continue
             if text[i + 1 : i + 2] != "&":
-                raise _Reject("background & or redirection")
+                raise fail("background & or redirection")
             end_segment("&&")
             i += 2
         elif c == ";":
             if text[i + 1 : i + 2] == ";":
-                raise _Reject(";;")
+                # The end of a case branch: an operator segment of its own (script_reason checks the place).
+                end_word()
+                if cur:
+                    segments.append(cur)
+                    cur = []
+                elif pending_op:
+                    raise fail(f"empty command around {pending_op!r}")
+                segments.append([_Word(";;", op=True)])
+                pending_op = ""
+                i += 2
+                continue
             end_segment(";")
             i += 1
         elif c in "<>":
@@ -1344,15 +1679,19 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
             if word is not None:
                 fd = "".join(word)
                 if quoted or sub or fd not in {"0", "1", "2"}:
-                    raise _Reject("redirection glued to a word")
+                    raise fail("redirection glued to a word")
                 word, glob = None, False
             i = redirection(i, fd)
-        elif c in "(){}":
-            raise _Reject("subshell, group or brace expansion")
+        elif c == ")":
+            end_word()  # after a case pattern; anywhere else script_reason refuses it
+            cur.append(_Word(")", op=True))
+            i += 1
+        elif c in "({}":
+            raise fail("subshell, group or brace expansion")
         elif c == "!":
-            raise _Reject("! (negation or history)")
+            raise fail("! (negation or history)")
         elif ord(c) < 32 or c == "\x7f":
-            raise _Reject("control character")
+            raise fail("control character")
         else:
             if c in "*?[":
                 glob = True
@@ -1363,7 +1702,7 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
     if cur:
         segments.append(cur)
     elif pending_op:
-        raise _Reject(f"command missing after {pending_op!r}")
+        raise fail(f"command missing after {pending_op!r}")
     return segments
 
 
@@ -1398,12 +1737,20 @@ def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int
     name = argv[0]
     if not name or "/" in name or "=" in name:
         return f"{name!r}: only plain command names (no paths, no variable assignments)"
+    if name == "busybox":
+        return _argv_reason(argv[1:], rules, depth + 1) if len(argv) > 1 else "busybox without an applet"
     if name in SHELLS:
         # `sh -c 'script'` is read-only when the script is.
         if len(argv) == 3 and argv[1].startswith("-") and not argv[1].startswith("--") and argv[1].endswith("c") \
                 and set(argv[1][1:]) <= set("ceuxl"):
+            if SUB_MARK in argv[2]:
+                return f"{name} -c with a command substitution or variable in the script (its text is not known)"
             return script_reason(argv[2], rules, depth + 1)
         return f"{name} without -c 'command'"
+    if name in {"awk", "sed"} and any(SUB_MARK in a for a in argv[1:]):
+        return f"{name} with a command substitution or variable in its arguments (the program is not known)"
+    if name == "qm" and argv[1:3] == ["guest", "exec"] or name == "pct" and argv[1:2] == ["exec"]:
+        argv = _exec_normalized(argv)
     if name == "set":
         if all(re.fullmatch(r"[-+][euxo]+|pipefail|errexit|nounset|xtrace", a) for a in argv[1:]):
             return ""
@@ -1415,14 +1762,49 @@ def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int
         return why
     if any(_match(rule, argv, rules, depth) for rule in rules):
         return ""
-    return f"not on the read-only list: {' '.join(argv)[:120]}"
+    # A wrapper rule (`pct exec <id> -- <cmd>`, `timeout <dur> <cmd>`) that fits up to the inner command:
+    # name the inner command's reason, that is the part a human needs to see.
+    for rule in rules:
+        if rule[-1] == "<cmd>" and len(argv) > len(rule) - 1 and _match(rule[:-1] + ("...",), argv, rules, depth):
+            inner = argv[len(rule) - 1 :]
+            why = _argv_reason(inner, rules, depth + 1)
+            if why:
+                return f"{why} (inside {' '.join(argv[: len(rule) - 1])})"
+    return f"not on the read-only list: {_clip_reason(' '.join(argv), 120)}"
 
 
 # Commands for which any extra argument is harmless (no option writes, runs or loops): they may take
 # arguments from a command substitution or from xargs.
 _ANY_ARGS = frozenset({"echo", "printf", "cat", "ls", "stat", "head", "grep", "egrep", "fgrep", "wc", "readlink",
-                       "realpath", "md5sum", "sha256sum", "du", "df", "which", "basename", "dirname", "true"})
+                       "realpath", "md5sum", "sha256sum", "du", "df", "which", "basename", "dirname", "true",
+                       "zcat", "xzcat", "bzcat", "zgrep", "zegrep", "zfgrep", "xzgrep", "bzgrep"})
 _XARGS_FLAGS = {"-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose"}
+
+
+def _exec_normalized(argv: list[str]) -> list[str]:
+    """`qm guest exec <id> [--timeout N] [--synchronous 0|1] [--pass-stdin 0|1] [--] cmd…` and
+    `pct exec <id> [--keep-env 0|1] [--] cmd…` as `… exec <id> -- cmd…` for the rules; the inner command is
+    then checked on its own (`<cmd>`). Unknown options are left in place (so no rule matches)."""
+    lead = 3 if argv[0] == "qm" else 2
+    if len(argv) <= lead:
+        return argv
+    head, rest = argv[: lead + 1], argv[lead + 1 :]
+    known = {"--timeout", "--synchronous", "--pass-stdin"} if argv[0] == "qm" else {"--keep-env"}
+    while rest and rest[0] != "--" and rest[0].startswith("--"):
+        opt, _, value = rest[0].partition("=")
+        if opt not in known:
+            return argv
+        if not value:
+            if len(rest) < 2 or not rest[1].isdigit():
+                return argv
+            rest = rest[2:]
+        else:
+            if not value.isdigit():
+                return argv
+            rest = rest[1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    return head + ["--"] + rest if rest else argv
 
 
 def _xargs_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int) -> str:
@@ -1446,31 +1828,184 @@ def _xargs_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: in
     return _argv_reason(inner, rules, depth + 1)
 
 
+def _keyword(word: _Word, *names: str) -> bool:
+    return not word.quoted and not word.op and not word.glob and word.text in names
+
+
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A loop value that is substituted as it is: no spaces, quotes, globs or expansions, never an option.
+_SAFE_VALUE = re.compile(r"[A-Za-z0-9_.:/@+,=%-]+")
+_MAX_VARIANTS = 64
+
+
+def _shown(words: list[_Word]) -> str:
+    """The command as the human wrote it, roughly (for reasons)."""
+    out = []
+    for w in words:
+        text = _VAR_REF.sub(lambda m: "$" + m.group(1), w.text).replace(SUB_MARK, "$(…)")
+        quote = " " in text or any(q for _, q in w.vars) or (w.quoted and not text)
+        out.append(f'"{text}"' if quote else text)
+    return " ".join(out)
+
+
+def _structure(segments: list[list[_Word]]) -> list[tuple[list[_Word], dict[str, list[str] | None]]]:
+    """The simple commands of a script with the loop variables they see: `for NAME in WORDS; do …; done` and
+    `case WORD in PATTERN) …;; esac` are understood, any other compound command is left to the allowlist
+    (and so refused). A loop variable maps to its values when they are plain words, None when they come from
+    a glob (absolute paths: never an option)."""
+    frames: list[dict[str, Any]] = []
+    out: list[tuple[list[_Word], dict[str, list[str] | None]]] = []
+
+    def env() -> dict[str, list[str] | None]:
+        return {f["name"]: f["values"] for f in frames if f["kind"] == "for" and f["body"]}
+
+    for seg in segments:
+        words = list(seg)
+        shown = _shown(words)
+        if words and _keyword(words[0], "do"):
+            if not frames or frames[-1]["kind"] != "for" or frames[-1]["body"]:
+                raise _Reject(f"`do` without `for` [in: {_clip_reason(shown)}]")
+            frames[-1]["body"] = True
+            words = words[1:]
+            if not words:
+                continue
+        if frames and frames[-1]["kind"] == "for" and not frames[-1]["body"]:
+            raise _Reject(f"`do` expected after `for` [in: {_clip_reason(shown)}]")
+        first = words[0]
+        if _keyword(first, "for"):
+            if len(words) < 4 or not _keyword(words[2], "in") or words[1].quoted or \
+                    not _NAME.fullmatch(words[1].text):
+                raise _Reject(f"only `for NAME in WORDS; do …; done` loops [in: {_clip_reason(shown)}]")
+            values: list[str] | None = []
+            for w in words[3:]:
+                if w.op or w.sub or w.vars:
+                    raise _Reject(f"loop words must be plain words or absolute globs [in: {_clip_reason(shown)}]")
+                if w.text.startswith("-"):
+                    raise _Reject(f"loop word {w.text!r} could be an option [in: {_clip_reason(shown)}]")
+                if w.glob:
+                    if not w.text.startswith(("/", "./", "~/")):
+                        raise _Reject(f"glob {w.text!r} must be an absolute or ./ path [in: {_clip_reason(shown)}]")
+                    values = None
+                elif values is not None:
+                    if _SAFE_VALUE.fullmatch(w.text):
+                        values.append(w.text)
+                    else:
+                        values = None
+            frames.append({"kind": "for", "name": words[1].text, "values": values, "body": False})
+            continue
+        if _keyword(first, "done"):
+            if len(words) != 1 or not frames or frames[-1]["kind"] != "for":
+                raise _Reject(f"`done` without a loop [in: {_clip_reason(shown)}]")
+            frames.pop()
+            continue
+        if _keyword(first, "case"):
+            if len(words) != 3 or not _keyword(words[2], "in") or words[1].op:
+                raise _Reject(f"only `case WORD in` [in: {_clip_reason(shown)}]")
+            known = env()
+            for name, _ in words[1].vars:
+                if name != "?" and name not in known:
+                    raise _Reject(f"variable ${name} is not a loop variable [in: {_clip_reason(shown)}]")
+            frames.append({"kind": "case"})
+            continue
+        if _keyword(first, "esac"):
+            if len(words) != 1 or not frames or frames[-1]["kind"] != "case":
+                raise _Reject(f"`esac` without `case` [in: {_clip_reason(shown)}]")
+            frames.pop()
+            continue
+        in_case = bool(frames) and frames[-1]["kind"] == "case"
+        if len(words) == 1 and first.op and first.text == ";;":
+            if not in_case:
+                raise _Reject(";; outside a case")
+            continue
+        if in_case:
+            close = next((k for k, w in enumerate(words) if w.op and w.text == ")"), -1)
+            if close > 0 and not any(w.op for w in words[:close]):
+                words = words[close + 1 :]  # the pattern only selects the branch; it runs nothing
+                if not words:
+                    continue
+        if any(w.op for w in words):
+            raise _Reject(f"unexpected {next(w.text for w in words if w.op)!r} [in: {_clip_reason(shown)}]")
+        out.append((words, env()))
+    if frames:
+        raise _Reject(f"unterminated `{frames[-1]['kind']}`")
+    return out
+
+
+def _variants(words: list[_Word], env: dict[str, list[str] | None]) -> list[list[_Word]]:
+    """The command with its variables filled in: every combination of plain loop values, glob loop values as
+    an unknown part (like a command substitution, but never an option), `$?` as a number."""
+    used = list(dict.fromkeys(name for w in words for name, _ in w.vars))
+    if not used:
+        return [words]
+    for name in used:
+        if name != "?" and name not in env:
+            raise _Reject(f"variable ${name} (only loop variables and $? are allowed) [in: "
+                          f"{_clip_reason(_shown(words))}]")
+    plain = [name for name in used if name != "?" and env[name] is not None]
+    combos = 1
+    for name in plain:
+        combos *= len(env[name] or [])
+    if combos > _MAX_VARIANTS:
+        plain = []
+    combos_list: list[dict[str, str]] = [{}]
+    for name in plain:
+        combos_list = [{**c, name: v} for c in combos_list for v in env[name] or []]
+    result = []
+    for combo in combos_list:
+        filled = []
+        for w in words:
+            if not w.vars:
+                filled.append(w)
+                continue
+            opaque = [(name, q) for name, q in w.vars if name != "?" and name not in combo]
+
+            def value(m: re.Match[str], combo: dict[str, str] = combo) -> str:
+                name = m.group(1)
+                if name == "?":
+                    return "0"
+                return combo.get(name, SUB_MARK)
+
+            text = _VAR_REF.sub(value, w.text)
+            filled.append(replace(w, text=text, vars=(), sub=w.sub or bool(opaque),
+                                  sub_unquoted=w.sub_unquoted or any(not q for _, q in opaque)))
+        result.append(filled)
+    return result
+
+
+def _command_reason(seg: list[_Word], rules: tuple[tuple[str, ...], ...], depth: int) -> str:
+    for pos, word in enumerate(seg):
+        if word.glob and (word.text.startswith("-") or not word.text.startswith(("/", "./", "~/"))):
+            return f"glob {word.text!r} must be an absolute or ./ path"
+        if word.sub:
+            # The output is not known here: never the command name; elsewhere only where any argument
+            # is harmless, or quoted after a fixed start that is not an option (/lib/modules/"$(uname -r)").
+            if pos == 0:
+                return "a command substitution or variable as the command name"
+            if seg[0].text not in _ANY_ARGS and (
+                    word.sub_unquoted or word.sub_first or word.text.startswith("-")):
+                return f"{seg[0].text}: the output of a command substitution could become an option"
+    return _argv_reason([w.text for w in seg], rules, depth)
+
+
 def script_reason(text: str, rules: tuple[tuple[str, ...], ...], depth: int = 0) -> str:
-    """Why the shell text is not read-only by rules, or "" when every command in it is."""
+    """Why the shell text is not read-only by rules, or "" when every command in it is. The reason names the
+    first command (or line) that is not read-only: "<why> [in: <command>]"."""
     if depth > 4:
         return "nested too deep"
     try:
         segments = lex(text, lambda inner: script_reason(inner, rules, depth + 1))
+        if not segments:
+            return "empty"
+        commands = _structure(segments)
+        for words, env in commands:
+            for seg in _variants(words, env):
+                why = _command_reason(seg, rules, depth)
+                if why:
+                    if "[in: " not in why and not why.startswith("not on the read-only list"):
+                        why = f"{why} [in: {_clip_reason(_shown(words))}]"
+                    return why
     except _Reject as exc:
         return str(exc)
-    if not segments:
-        return "empty"
-    for seg in segments:
-        for pos, word in enumerate(seg):
-            if word.glob and (word.text.startswith("-") or not word.text.startswith(("/", "./", "~/"))):
-                return f"glob {word.text!r} must be an absolute or ./ path"
-            if word.sub:
-                # The output is not known here: never the command name; elsewhere only where any argument
-                # is harmless, or quoted after a fixed start that is not an option (/lib/modules/"$(uname -r)").
-                if pos == 0:
-                    return "a command substitution as the command name"
-                if seg[0].text not in _ANY_ARGS and (
-                        word.sub_unquoted or word.sub_first or word.text.startswith("-")):
-                    return f"{seg[0].text}: the output of a command substitution could become an option"
-        why = _argv_reason([w.text for w in seg], rules, depth)
-        if why:
-            return why
     return ""
 
 

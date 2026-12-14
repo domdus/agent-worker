@@ -233,7 +233,7 @@ def test_stdin_scripts_are_auto_allowed_only_when_every_line_reads():
     ok = b"#!/bin/bash\nset -euo pipefail\n# status\nqm list\npct list\ndf -h | grep -v tmpfs\n\nuptime\n"
     assert ssh_review.readonly_reason("bash -s", ok, True, RULES) == ""
     assert ssh_review.readonly_reason("", ok, True, RULES) == ""  # heredoc to the login shell
-    for bad in (b"qm list\nqm start 101\n", b"for i in 1 2; do qm config $i; done\n", b"X=$(qm list)\n",
+    for bad in (b"qm list\nqm start 101\n", b"for i in 1 2; do qm start $i; done\n", b"X=$(qm list)\n",
                 b"cat <<EOF > /etc/x\nhi\nEOF\n", b"qm list > /tmp/list\n", b"uptime\nrm -f /tmp/x\n",
                 b"echo cmVib290 | base64 -d | sh\n", b"\xff\xfe"):
         assert ssh_review.readonly_reason("bash -s", bad, True, RULES) != "", bad
@@ -673,7 +673,7 @@ def test_read_only_diagnostics_pass(command):
         "ethtool -w eth0 data /tmp/x", "ethtool --reset eth0 all", "ethtool -U eth0 delete 1", "sensors -s",
         # timeout
         "timeout 5 reboot", "timeout 5 rm -rf /", "timeout 5s sed -i 1d f", "timeout 5 bash -c 'reboot'",
-        "timeout -s KILL 5 ls", "timeout x ls", "timeout 5", "timeout 5 timeout 5 timeout 5 timeout 5 timeout 5 ls",
+        "timeout x ls", "timeout 5", "timeout 5 timeout 5 timeout 5 timeout 5 timeout 5 ls",
         # other side effects
         "mount -o remount,rw /", "mount /dev/sdb1 /mnt", "umount /mnt", "uniq in out", "uniq -c in /etc/out",
         "sort -o /etc/x f", "sort --output=/etc/x f", "sort --out=/etc/x f", "sort --compress-program=sh f",
