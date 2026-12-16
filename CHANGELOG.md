@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.10 (2026-12-16)
+
+Read-only diagnostics with `if`/loops/groups no longer ask; the reason points at the first blocking command.
+
+### Added
+
+- Read-only: `if … then … [elif …] [else …] fi`, `while`/`until` (not with an always-true condition), `!` before a command, `{ …; }` groups, `test`/`[ … ]`, single- and multi-line.
+- Read-only: `for v in $(read-only cmd)`; `$v` only as an argument (never the command name, never inside `sh -c`, `awk`, `sed`, never in redirections) and as the guest id of `pct exec|config|status`/`qm guest exec|config …`.
+- Read-only: `gawk`, `mawk`, `nawk` with the same program checks as `awk` (no `system()`, no command `getline`, no `print >`/`>>`/`|`, no `-f`/`-E`/`-i inplace`/`-l`).
+- Agent instructions: prefer straight-line read-only commands over if/else fallbacks and loops; no loop variables inside `sh -c` strings.
+
+### Changed
+
+- `readonly_reason` names the first blocking command in text order (0.7.9 could report a later structure error, e.g. "`do` without `for`").
+
+### Upgrade notes
+
+- Image: `ghcr.io/domdus/agent-worker:0.7.10` (or `:latest`). Recreating the container stops running jobs.
+
 ## 0.7.9 (2026-12-14)
 
 Read-only diagnostics on routers and Proxmox guests no longer ask; when a call asks, the approval says why.

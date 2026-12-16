@@ -130,7 +130,7 @@ def test_reading_commands_are_auto_allowed(command):
         "synoservicectl --restart nginx", "synoservicectl --stop nginx", "synopkg start Docker",
         "synopkg uninstall Docker",
         # variables and loops
-        "echo $HOME", "for f in $(ls /); do cat \"$f\"; done", "for f in -rf; do ls $f; done",
+        "echo $HOME", "for f in $(ls /); do $f; done", "for f in -rf; do ls $f; done",
         "for f in *; do cat \"$f\"; done", "for f in /tmp/*; do \"$f\"; done", "for f in /tmp/*; do rm \"$f\"; done",
         "for c in rm; do $c -rf /x; done", "for f in /tmp/*; do sed \"$f\" /etc/hosts; done",
         "for f in /tmp/*; do sh -c \"cat $f\"; done", "for f in /tmp/*; do awk \"$f\"; done",
