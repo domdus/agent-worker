@@ -24,7 +24,7 @@ import re
 import shlex
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -669,7 +669,7 @@ DEFAULT_READONLY: tuple[str, ...] = (
     # files and text (read only)
     "cat ...", "ls ...", "head ...", "tail ...", "grep ...", "egrep ...", "fgrep ...", "wc ...", "stat ...",
     "echo ...", "readlink ...", "realpath ...", "md5sum ...", "sha256sum ...", "cut ...", "tr ...",
-    "sort ...", "uniq ...", "jq ...", "awk ...", "sed ...", "timeout <dur> <cmd>", "timeout -k <dur> <dur> <cmd>",
+    "sort ...", "uniq ...", "jq ...", "awk ...", "gawk ...", "mawk ...", "nawk ...", "sed ...", "timeout <dur> <cmd>", "timeout -k <dur> <dur> <cmd>",
     # system state
     "df ...", "du ...", "free ...", "uptime ...", "uname ...", "whoami", "id ...", "hostname", "hostname -f",
     "hostname -I", "hostname -i", "hostnamectl", "hostnamectl status", "date", "ps ...", "lsblk ...",
@@ -712,13 +712,15 @@ DEFAULT_READONLY: tuple[str, ...] = (
     "synoservicectl --status <arg>", "synoservicectl --is-enabled <arg>", "synoservicectl --is-enable <arg>",
     "synoservicectl --list", "synoservice --status ...", "synopkg status <arg>", "synopkg list ...",
     "synopkg version <arg>", "synopkg is_onoff <arg>",
+    # 0.7.10: conditions in if/while/until
+    "test ...", "[ ...",
 )
 
 _NEVER_COMMANDS = frozenset({
     "tee", "dd", "rm", "mv", "cp", "ln", "chmod", "chown", "chgrp", "mkdir", "rmdir", "touch", "truncate",
     "shred", "install", "eval", "exec", "source", ".", "sudo", "su", "doas", "reboot", "shutdown",
     "poweroff", "halt", "kill", "pkill", "killall", "umount", "mkfs", "fdisk", "parted",
-    "wipefs", "perl", "python", "python3", "env", "nohup", "watch", "gawk", "mawk", "nawk", "setpci", "nice", "curl",
+    "wipefs", "perl", "python", "python3", "env", "nohup", "watch", "setpci", "nice", "curl",
     "wget", "scp", "ssh", "rsync", "apt", "apt-get", "dpkg", "opkg", "yum", "dnf", "pip", "npm", "patch",
     "vi", "vim", "nano", "ed", "less", "more", "trap", "alias", "export", "unset", "read", "cd", "pushd",
 })
@@ -826,8 +828,13 @@ def _awk_strip_strings(prog: str) -> str:
     return "".join(out)
 
 
+_AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
+
+
 def _awk_reason(argv: list[str]) -> str:
-    """awk only with -F/-v and a program that runs nothing and writes nothing."""
+    """awk (gawk/mawk/nawk) only with -F/-v and a program that runs nothing and writes nothing: no
+    system(), no getline from a command, no print/printf with > >> or |, no @include/@load, no /inet;
+    no -f/-E program files, no -i inplace/-l extensions. Field references ($1) are awk's, not the shell's."""
     i, prog = 1, None
     while i < len(argv):
         a = argv[i]
@@ -841,10 +848,10 @@ def _awk_reason(argv: list[str]) -> str:
             i += 1
             continue
         if a.startswith("-") and a != "-":
-            return f"awk {a} is not allowed (only -F and -v; no -f program files)"
+            return f"{argv[0]} {a} is not allowed (only -F and -v; no -f/-E program files, no -i inplace)"
         break
     if i >= len(argv):
-        return "awk without a program"
+        return f"{argv[0]} without a program"
     prog = argv[i]
     if "/inet" in prog or "@" in prog:
         return "awk program uses network files or @include/@load/indirect calls"
@@ -1314,7 +1321,7 @@ def _special(argv: list[str]) -> str:
         return _nvidia_reason(argv)
     if name == "crontab":
         return _crontab_reason(argv)
-    if name == "awk":
+    if name in _AWKS:
         return _awk_reason(argv)
     if name == "sed":
         return _sed_reason(argv)
@@ -1388,6 +1395,7 @@ class _Word:
     quoted: bool = False       # has quotes, backslashes or expansions (so it is no reserved word like `for`)
     op: bool = False           # an operator token: `)` after a case pattern, or `;;`
     vars: tuple[tuple[str, bool], ...] = ()  # ($name, inside double quotes) used in the word
+    opaque_var: bool = False   # the whole word is one loop variable whose values are not known
 
 
 # A command substitution stands for this in the word (never a digit, never starts an option).
@@ -1435,8 +1443,10 @@ def lex(text: str, sub_check: Callable[[str], str] | None = None) -> list[list[_
     `&>/dev/null`, `</dev/null`, `2>&1`, `>&2`), which are dropped from the words, and command substitutions
     `$(...)` / backticks whose content sub_check accepts (it returns why not, or ""), and variable references
     `$name`, `${name}`, `$?` (kept as markers; script_reason allows only loop variables and `$?`). `)` and
-    `;;` become operator words for case branches. Raises _Reject on anything else: other redirections, other
-    parameter expansions, subshells, braces, background &, !, heredocs, control characters."""
+    `;;` become operator words for case branches; `{`, `}`, `!` and `!=` standing alone become plain words
+    (script_reason reads them as group/negation at a command start). Raises _Reject on anything else: other
+    redirections, other parameter expansions, subshells, brace expansion, background &, heredocs, control
+    characters."""
     try:
         return _lex(text, sub_check)
     except _Reject as exc:
@@ -1476,7 +1486,10 @@ def _lex(text: str, sub_check: Callable[[str], str] | None) -> list[list[_Word]]
     def end_word() -> None:
         nonlocal word, glob, quoted, sub, sub_unquoted, sub_first, wvars
         if word is not None:
-            cur.append(_Word("".join(word), glob, sub, sub_unquoted, sub_first, quoted or sub or bool(wvars),
+            text_ = "".join(word)
+            if text_ == "[" and not quoted:
+                glob = False  # the test command `[`, no bracket pattern
+            cur.append(_Word(text_, glob, sub, sub_unquoted, sub_first, quoted or sub or bool(wvars),
                              vars=tuple(wvars)))
         word, glob, quoted, sub, sub_unquoted, sub_first, wvars = None, False, False, False, False, False, []
 
@@ -1686,10 +1699,22 @@ def _lex(text: str, sub_check: Callable[[str], str] | None) -> list[list[_Word]]
             end_word()  # after a case pattern; anywhere else script_reason refuses it
             cur.append(_Word(")", op=True))
             i += 1
+        elif c == "{" and word is None and (i + 1 >= n or text[i + 1] in " \t\n"):
+            cur.append(_Word("{"))  # a group `{ …; }` at a command start (script_reason checks), else a plain `{`
+            i += 1
+        elif c == "}" and word is None and (i + 1 >= n or text[i + 1] in " \t\n;|&)<>"):
+            cur.append(_Word("}"))
+            i += 1
+        elif c == "!" and word is None and (i + 1 >= n or text[i + 1] in " \t\n"):
+            cur.append(_Word("!"))  # negation at a command start, else an argument (`[ ! -f x ]`)
+            i += 1
+        elif c == "!" and word is None and text[i + 1 : i + 2] == "=" and (i + 2 >= n or text[i + 2] in " \t\n"):
+            cur.append(_Word("!="))
+            i += 2
         elif c in "({}":
             raise fail("subshell, group or brace expansion")
         elif c == "!":
-            raise fail("! (negation or history)")
+            raise fail("! (only as a word of its own: negation or a test operator)")
         elif ord(c) < 32 or c == "\x7f":
             raise fail("control character")
         else:
@@ -1744,10 +1769,11 @@ def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int
         if len(argv) == 3 and argv[1].startswith("-") and not argv[1].startswith("--") and argv[1].endswith("c") \
                 and set(argv[1][1:]) <= set("ceuxl"):
             if SUB_MARK in argv[2]:
-                return f"{name} -c with a command substitution or variable in the script (its text is not known)"
+                return (f"{name} -c with a loop variable or command substitution inside the script (its text is "
+                        "not known; keep variables outside the quoted script)")
             return script_reason(argv[2], rules, depth + 1)
         return f"{name} without -c 'command'"
-    if name in {"awk", "sed"} and any(SUB_MARK in a for a in argv[1:]):
+    if (name in _AWKS or name == "sed") and any(SUB_MARK in a for a in argv[1:]):
         return f"{name} with a command substitution or variable in its arguments (the program is not known)"
     if name == "qm" and argv[1:3] == ["guest", "exec"] or name == "pct" and argv[1:2] == ["exec"]:
         argv = _exec_normalized(argv)
@@ -1777,7 +1803,7 @@ def _argv_reason(argv: list[str], rules: tuple[tuple[str, ...], ...], depth: int
 # arguments from a command substitution or from xargs.
 _ANY_ARGS = frozenset({"echo", "printf", "cat", "ls", "stat", "head", "grep", "egrep", "fgrep", "wc", "readlink",
                        "realpath", "md5sum", "sha256sum", "du", "df", "which", "basename", "dirname", "true",
-                       "zcat", "xzcat", "bzcat", "zgrep", "zegrep", "zfgrep", "xzgrep", "bzgrep"})
+                       "zcat", "xzcat", "bzcat", "zgrep", "zegrep", "zfgrep", "xzgrep", "bzgrep", "test", "["})
 _XARGS_FLAGS = {"-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose"}
 
 
@@ -1848,92 +1874,144 @@ def _shown(words: list[_Word]) -> str:
     return " ".join(out)
 
 
-def _structure(segments: list[list[_Word]]) -> list[tuple[list[_Word], dict[str, list[str] | None]]]:
-    """The simple commands of a script with the loop variables they see: `for NAME in WORDS; do …; done` and
-    `case WORD in PATTERN) …;; esac` are understood, any other compound command is left to the allowlist
-    (and so refused). A loop variable maps to its values when they are plain words, None when they come from
-    a glob (absolute paths: never an option)."""
-    frames: list[dict[str, Any]] = []
-    out: list[tuple[list[_Word], dict[str, list[str] | None]]] = []
+# Loop values that are not known: a glob (absolute paths, never an option) or a command substitution (any
+# word, could be an option).
+_GLOB_VALUES = None
+_ANY_VALUES = "any"
+# Conditions that never fail: `while true` and the like would never end.
+_ALWAYS_OK = frozenset({"true", ":", "echo", "printf", "date", "pwd", "uptime", "whoami", "id", "nproc", "uname",
+                        "hostname", "sleep"})
+_CLOSERS = {"done": ("for", "while", "until"), "fi": ("if",), "}": ("{",), "esac": ("case",)}
 
-    def env() -> dict[str, list[str] | None]:
-        return {f["name"]: f["values"] for f in frames if f["kind"] == "for" and f["body"]}
+
+def _endless(frame: dict[str, Any]) -> bool:
+    """A while/until whose (last) condition command always succeeds (or, for until, always fails)."""
+    words, negated = frame["conds"][-1]
+    texts = [w.text for w in words]
+    always = (not words[0].quoted and texts[0] in _ALWAYS_OK) or (
+        texts[0] in {"test", "["} and len([t for t in texts[1:] if t != "]"]) == 1 and texts[1] not in {"", "]"})
+    return always and (frame["kind"] == "while") != negated
+
+
+def _structure(segments: list[list[_Word]]) -> Iterator[tuple[list[_Word], dict[str, Any]]]:
+    """The simple commands of a script, in order, with the loop variables they see. Understood (0.7.9/0.7.10):
+    `for NAME in WORDS|$(cmd); do …; done`, `case WORD in PATTERN) …;; esac`, `if …; then …; [elif …; then …;]
+    [else …;] fi`, `while|until …; do …; done`, `{ …; }` and `!` before a command. Keywords only count at a
+    command start, like in the shell; anything else is left to the allowlist (and so refused). A loop variable
+    maps to its values when they are plain words, None for a glob, "any" for a command substitution."""
+    frames: list[dict[str, Any]] = []
+
+    def env() -> dict[str, Any]:
+        return {f["name"]: f["values"] for f in frames if f["kind"] == "for" and f["state"] == "body"}
 
     for seg in segments:
         words = list(seg)
-        shown = _shown(words)
-        if words and _keyword(words[0], "do"):
-            if not frames or frames[-1]["kind"] != "for" or frames[-1]["body"]:
-                raise _Reject(f"`do` without `for` [in: {_clip_reason(shown)}]")
-            frames[-1]["body"] = True
+        where = f" [in: {_clip_reason(_shown(words))}]"
+        top = frames[-1] if frames else None
+        if top and top["kind"] == "case":
+            close = next((k for k, w in enumerate(words) if w.op and w.text == ")"), -1)
+            if close > 0 and not any(w.op for w in words[:close]):
+                words = words[close + 1 :]  # the pattern only selects the branch; it runs nothing
+        negated = False
+        while words:
+            w = words[0]
+            top = frames[-1] if frames else None
+            if negated and not _keyword(w, "!"):
+                if _keyword(w, "do", "then", "elif", "else", "if", "while", "until", "{", "for", "case"):
+                    raise _Reject("`!` only before a simple command" + where)
+                break
+            if _keyword(w, "do"):
+                if not top or top["kind"] not in {"for", "while", "until"} or top["state"] != "head":
+                    raise _Reject("`do` without `for`, `while` or `until`" + where)
+                if top["kind"] != "for":
+                    if not top["conds"]:
+                        raise _Reject(f"`{top['kind']}` without a condition" + where)
+                    if _endless(top):
+                        raise _Reject(f"`{top['kind']}` loop whose condition never ends it" + where)
+                top["state"] = "body"
+            elif _keyword(w, "then"):
+                if not top or top["kind"] != "if" or top["state"] != "head" or not top["conds"]:
+                    raise _Reject("`then` without `if …;`" + where)
+                top["state"] = "then"
+            elif _keyword(w, "elif", "else"):
+                if not top or top["kind"] != "if" or top["state"] != "then":
+                    raise _Reject(f"`{w.text}` without `if … then`" + where)
+                top["state"], top["conds"] = ("head" if w.text == "elif" else "else"), []
+            elif _keyword(w, "if", "while", "until"):
+                frames.append({"kind": w.text, "state": "head", "conds": []})
+            elif _keyword(w, "{"):
+                frames.append({"kind": "{", "state": "body"})
+            elif _keyword(w, "!"):
+                negated = not negated
+            else:
+                break
             words = words[1:]
-            if not words:
-                continue
-        if frames and frames[-1]["kind"] == "for" and not frames[-1]["body"]:
-            raise _Reject(f"`do` expected after `for` [in: {_clip_reason(shown)}]")
+        if not words:
+            if negated:
+                raise _Reject("`!` without a command" + where)
+            continue
+        top = frames[-1] if frames else None
+        if top and top["kind"] == "for" and top["state"] == "head":
+            raise _Reject("`do` expected after `for`" + where)
         first = words[0]
         if _keyword(first, "for"):
             if len(words) < 4 or not _keyword(words[2], "in") or words[1].quoted or \
                     not _NAME.fullmatch(words[1].text):
-                raise _Reject(f"only `for NAME in WORDS; do …; done` loops [in: {_clip_reason(shown)}]")
-            values: list[str] | None = []
+                raise _Reject("only `for NAME in WORDS; do …; done` loops" + where)
+            values: Any = []
             for w in words[3:]:
-                if w.op or w.sub or w.vars:
-                    raise _Reject(f"loop words must be plain words or absolute globs [in: {_clip_reason(shown)}]")
+                if w.op or w.vars:
+                    raise _Reject("loop words must be plain words, absolute globs or one $(…)" + where)
+                if w.sub:
+                    if len(words) != 4 or w.text != SUB_MARK:
+                        raise _Reject("a command substitution must be the only loop word: for NAME in $(…)" + where)
+                    values = _ANY_VALUES
+                    break
                 if w.text.startswith("-"):
-                    raise _Reject(f"loop word {w.text!r} could be an option [in: {_clip_reason(shown)}]")
+                    raise _Reject(f"loop word {w.text!r} could be an option" + where)
                 if w.glob:
                     if not w.text.startswith(("/", "./", "~/")):
-                        raise _Reject(f"glob {w.text!r} must be an absolute or ./ path [in: {_clip_reason(shown)}]")
-                    values = None
+                        raise _Reject(f"glob {w.text!r} must be an absolute or ./ path" + where)
+                    values = _GLOB_VALUES
                 elif values is not None:
                     if _SAFE_VALUE.fullmatch(w.text):
                         values.append(w.text)
                     else:
-                        values = None
-            frames.append({"kind": "for", "name": words[1].text, "values": values, "body": False})
+                        values = _GLOB_VALUES
+            frames.append({"kind": "for", "name": words[1].text, "values": values, "state": "head"})
             continue
-        if _keyword(first, "done"):
-            if len(words) != 1 or not frames or frames[-1]["kind"] != "for":
-                raise _Reject(f"`done` without a loop [in: {_clip_reason(shown)}]")
+        if any(_keyword(first, k) for k in _CLOSERS):
+            if len(words) != 1 or not top or top["kind"] not in _CLOSERS[first.text] or \
+                    top["state"] not in {"body", "then", "else"}:
+                raise _Reject(f"`{first.text}` without its opening keyword" + where)
             frames.pop()
             continue
         if _keyword(first, "case"):
             if len(words) != 3 or not _keyword(words[2], "in") or words[1].op:
-                raise _Reject(f"only `case WORD in` [in: {_clip_reason(shown)}]")
+                raise _Reject("only `case WORD in`" + where)
             known = env()
             for name, _ in words[1].vars:
                 if name != "?" and name not in known:
-                    raise _Reject(f"variable ${name} is not a loop variable [in: {_clip_reason(shown)}]")
-            frames.append({"kind": "case"})
+                    raise _Reject(f"variable ${name} is not a loop variable" + where)
+            frames.append({"kind": "case", "state": "body"})
             continue
-        if _keyword(first, "esac"):
-            if len(words) != 1 or not frames or frames[-1]["kind"] != "case":
-                raise _Reject(f"`esac` without `case` [in: {_clip_reason(shown)}]")
-            frames.pop()
-            continue
-        in_case = bool(frames) and frames[-1]["kind"] == "case"
         if len(words) == 1 and first.op and first.text == ";;":
-            if not in_case:
+            if not top or top["kind"] != "case":
                 raise _Reject(";; outside a case")
             continue
-        if in_case:
-            close = next((k for k, w in enumerate(words) if w.op and w.text == ")"), -1)
-            if close > 0 and not any(w.op for w in words[:close]):
-                words = words[close + 1 :]  # the pattern only selects the branch; it runs nothing
-                if not words:
-                    continue
         if any(w.op for w in words):
-            raise _Reject(f"unexpected {next(w.text for w in words if w.op)!r} [in: {_clip_reason(shown)}]")
-        out.append((words, env()))
+            raise _Reject(f"unexpected {next(w.text for w in words if w.op)!r}" + where)
+        if top and top["kind"] in {"if", "while", "until"} and top["state"] == "head":
+            top["conds"].append((words, negated))
+        yield words, env()
     if frames:
         raise _Reject(f"unterminated `{frames[-1]['kind']}`")
-    return out
 
 
-def _variants(words: list[_Word], env: dict[str, list[str] | None]) -> list[list[_Word]]:
-    """The command with its variables filled in: every combination of plain loop values, glob loop values as
-    an unknown part (like a command substitution, but never an option), `$?` as a number."""
+def _variants(words: list[_Word], env: dict[str, Any]) -> list[list[_Word]]:
+    """The command with its variables filled in: every combination of plain loop values; glob loop values
+    (never an option) and $(…) loop values (any word) as an unknown part like a command substitution; `$?`
+    as a number."""
     used = list(dict.fromkeys(name for w in words for name, _ in w.vars))
     if not used:
         return [words]
@@ -1941,15 +2019,15 @@ def _variants(words: list[_Word], env: dict[str, list[str] | None]) -> list[list
         if name != "?" and name not in env:
             raise _Reject(f"variable ${name} (only loop variables and $? are allowed) [in: "
                           f"{_clip_reason(_shown(words))}]")
-    plain = [name for name in used if name != "?" and env[name] is not None]
+    plain = [name for name in used if name != "?" and isinstance(env[name], list)]
     combos = 1
     for name in plain:
-        combos *= len(env[name] or [])
+        combos *= len(env[name])
     if combos > _MAX_VARIANTS:
         plain = []
     combos_list: list[dict[str, str]] = [{}]
     for name in plain:
-        combos_list = [{**c, name: v} for c in combos_list for v in env[name] or []]
+        combos_list = [{**c, name: v} for c in combos_list for v in env[name]]
     result = []
     for combo in combos_list:
         filled = []
@@ -1958,6 +2036,9 @@ def _variants(words: list[_Word], env: dict[str, list[str] | None]) -> list[list
                 filled.append(w)
                 continue
             opaque = [(name, q) for name, q in w.vars if name != "?" and name not in combo]
+            lead = _VAR_REF.match(w.text)
+            first_any = bool(lead) and lead.group(1) in env and env[lead.group(1)] == _ANY_VALUES \
+                and lead.group(1) not in combo
 
             def value(m: re.Match[str], combo: dict[str, str] = combo) -> str:
                 name = m.group(1)
@@ -1966,13 +2047,31 @@ def _variants(words: list[_Word], env: dict[str, list[str] | None]) -> list[list
                 return combo.get(name, SUB_MARK)
 
             text = _VAR_REF.sub(value, w.text)
+            whole = bool(lead) and lead.end() == len(w.text) and bool(opaque)
             filled.append(replace(w, text=text, vars=(), sub=w.sub or bool(opaque),
-                                  sub_unquoted=w.sub_unquoted or any(not q for _, q in opaque)))
+                                  sub_unquoted=w.sub_unquoted or any(not q for _, q in opaque),
+                                  sub_first=w.sub_first or first_any, opaque_var=whole))
         result.append(filled)
     return result
 
 
+def _id_position(seg: list[_Word]) -> int:
+    """Where `pct <sub> <id>` / `qm <sub> <id>` / `qm guest exec|cmd <id>` take the guest id, or -1."""
+    if not seg or seg[0].text not in {"pct", "qm"} or seg[0].quoted:
+        return -1
+    return 3 if seg[0].text == "qm" and len(seg) > 1 and seg[1].text == "guest" else 2
+
+
 def _command_reason(seg: list[_Word], rules: tuple[tuple[str, ...], ...], depth: int) -> str:
+    pos_id = _id_position(seg)
+    if 0 < pos_id < len(seg) and seg[pos_id].opaque_var:
+        # A loop variable as the guest id (`for ct in $(pct list | awk …); do pct exec $ct -- …`): pct/qm refuse
+        # anything but a number before running anything, the rest of the command is checked as with an id.
+        head = " ".join(w.text for w in seg[:pos_id])
+        seg = list(seg)
+        seg[pos_id] = _Word("0")
+        why = _command_reason(seg, rules, depth)
+        return why.replace(f"{head} 0", f"{head} $…") if why else ""
     for pos, word in enumerate(seg):
         if word.glob and (word.text.startswith("-") or not word.text.startswith(("/", "./", "~/"))):
             return f"glob {word.text!r} must be an absolute or ./ path"
@@ -1983,21 +2082,20 @@ def _command_reason(seg: list[_Word], rules: tuple[tuple[str, ...], ...], depth:
                 return "a command substitution or variable as the command name"
             if seg[0].text not in _ANY_ARGS and (
                     word.sub_unquoted or word.sub_first or word.text.startswith("-")):
-                return f"{seg[0].text}: the output of a command substitution could become an option"
+                return f"{seg[0].text}: the output of a command substitution or loop variable could become an option"
     return _argv_reason([w.text for w in seg], rules, depth)
 
 
 def script_reason(text: str, rules: tuple[tuple[str, ...], ...], depth: int = 0) -> str:
     """Why the shell text is not read-only by rules, or "" when every command in it is. The reason names the
-    first command (or line) that is not read-only: "<why> [in: <command>]"."""
+    first command (or line) that is not read-only, in the order of the text: "<why> [in: <command>]"."""
     if depth > 4:
         return "nested too deep"
     try:
         segments = lex(text, lambda inner: script_reason(inner, rules, depth + 1))
         if not segments:
             return "empty"
-        commands = _structure(segments)
-        for words, env in commands:
+        for words, env in _structure(segments):
             for seg in _variants(words, env):
                 why = _command_reason(seg, rules, depth)
                 if why:

@@ -219,7 +219,7 @@ def test_read_only_commands_pass(command):
         # shell tricks
         "cat /etc/hosts > /tmp/x", "cat /etc/hosts >> /tmp/x", "cat < /etc/hosts", "ls; rm -rf /", "ls && rm -rf /",
         "ls || reboot", "ls & reboot", "ls $(reboot)", "ls `reboot`", "ls \"$(reboot)\"", "ls ${HOME}", "ls $HOME",
-        "(reboot)", "{ reboot; }", "echo {a,b}", "! ls", "FOO=bar ls", "/sbin/reboot", "./ls", "ls *", "ss -[K]",
+        "(reboot)", "{ reboot; }", "echo {a,b}", "! reboot", "FOO=bar ls", "/sbin/reboot", "./ls", "ls *", "ss -[K]",
         "eval ls", "xargs rm < f", "ls |& tee x", "cat x | sh", "cat x | bash", "bash -c 'rm -rf /'",
         "sh -c 'ls' -- extra", "bash", "ls |", "ls\nreboot", "ls \\\n&& reboot", "find / -delete",
         "env reboot", "sudo cat /etc/shadow", "watch ls", "timeout 5 reboot", "ls\x00", "",
@@ -639,7 +639,7 @@ def test_read_only_diagnostics_pass(command):
         "awk '{printf \"%s\", $0 | \"sh\"}' f", "awk 'BEGIN{\"id\" | getline x; print x}'",
         "awk 'BEGIN{while ((\"reboot\" | getline l) > 0) n++}'", "awk -f prog.awk f", "awk -e '{print}' f",
         "awk '@load \"filefuncs\"; {print}' f", "awk 'BEGIN{print |& \"/inet/tcp/0/h/80\"}'",
-        "awk -o/tmp/x '{print}' f", "gawk '{print}' f", "awk", "awk '{print; x = $1 > \"f\"}'",
+        "awk -o/tmp/x '{print}' f", "gawk '{print > \"/tmp/x\"}' f", "awk", "awk '{print; x = $1 > \"f\"}'",
         # sed: in place, write, execute, script files
         "sed -i s/a/b/ f", "sed -ni p f", "sed --in-place s/a/b/ f", "sed -i.bak 1d f", "sed -f s.sed f",
         "sed 'w /etc/x' f", "sed -n '1w /etc/x' f", "sed 's/a/b/w /etc/x' f", "sed 's/a/b/gw /etc/x' f",
